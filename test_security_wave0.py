@@ -32,7 +32,10 @@ class TestNapCatPanelWave0Security(AioHTTPTestCase):
         )
         upstream_app.router.add_get(
             "/webui/app.js",
-            lambda _r: web.Response(text="console.log('ok');", content_type="application/javascript"),
+            lambda _r: web.Response(
+                text='const cfg={basename:"/webui/",font:"/webui/fonts/AaCute.woff"};console.log(cfg);',
+                content_type="application/javascript",
+            ),
         )
         upstream_app.router.add_get(
             "/api/events",
@@ -302,20 +305,25 @@ class TestNapCatPanelWave0Security(AioHTTPTestCase):
         self.assertEqual(r_bad_sid.status, 401)
         self.plugin._fetch_napcat_credential.assert_not_awaited()
 
-        # Valid /_s/<sid>/webui/ without cookies -> 200 with JWT shim, X-NapCat-Session & rewritten asset URL
+        # Valid /_s/<sid>/webui/ without cookies -> 200 with JWT shim, X-NapCat-Session, serviceWorker guard & rewritten asset URL
         r_html = await self.client.get(loc, headers={"Host": self._valid_host()})
         self.assertEqual(r_html.status, 200)
         body = await r_html.text()
         self.assertIn("mock_jwt_cred_xyz", body)
         self.assertIn("X-NapCat-Session", body)
+        self.assertIn("serviceWorker", body)
         self.assertIn(f'src="/_s/{sid}/webui/app.js"', body)
 
-        # Sub-resource via /_s/<sid>/webui/app.js without cookies -> 200
+        # Sub-resource via /_s/<sid>/webui/app.js without cookies -> 200 with basename & static asset rewrite
         r_js = await self.client.get(
             f"/_s/{sid}/webui/app.js",
             headers={"Host": self._valid_host(), "Origin": "null"},
         )
         self.assertEqual(r_js.status, 200)
+        js_body = await r_js.text()
+        self.assertIn(f'basename:"/_s/{sid}/webui/"', js_body)
+        self.assertIn(f'"/_s/{sid}/webui/fonts/AaCute.woff"', js_body)
+        self.assertEqual(r_js.headers.get("Cache-Control"), "no-store")
 
         # SSE via /_s/<sid>/api/events with Origin: null and NO cookies -> 200
         r_sse1 = await self.client.get(

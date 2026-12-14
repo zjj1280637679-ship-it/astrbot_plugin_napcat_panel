@@ -26,7 +26,7 @@
 ## 5. 补丁 vs 改机制 ADR & SLO / 量化验收指标
 - **ADR（Gate 0B）**：
   - Wave 0 采用轻量票据-Cookie 会话机制根治跨域窃密并补偿零手输体验；Wave 3 对冷启动防多开与 `_ws_connected` 状态机坚持精准补丁（不引入外部守护进程框架），保持与既有 `AiocqhttpAdapter` 100% 兼容。
-  - **v2.0.1（AstrBot v4.30+ 沙箱侧栏适配）**：AstrBot 宿主将侧栏插件视图置于 `sandbox="allow-scripts allow-forms allow-downloads"`（无 `allow-same-origin`），导致 `Origin: null` 且嵌套 `<iframe>` 无 Cookie Jar。坚持在既有 `:8131` 代理内最小机制升级——以「条件 `Origin: null`（强制密码学令牌头，禁 `ACAC`）+ `/_s/<sid>/` 无 Cookie 路径会话」替代任何宽松 CORS 妥协，既修复侧栏 403/401 又维持同等抗跨站/抗 DNS Rebinding 强度。
+  - **v2.0.1–v2.0.2（AstrBot v4.30+ 沙箱侧栏全链路适配）**：AstrBot 宿主将侧栏插件视图置于 `sandbox="allow-scripts allow-forms allow-downloads"`（无 `allow-same-origin`），导致 `Origin: null`、嵌套 `<iframe>` 无 Cookie Jar、读取 `navigator.serviceWorker` 抛 `SecurityError`，且 NapCat WebUI JS 包硬编码 React Router `basename:"/webui/"` 在 `/_s/<sid>/webui/` 下拒配路由。坚持在既有 `:8131` 代理内最小机制升级——以「条件 `Origin: null`（强制密码学令牌头，禁 `ACAC`/`PNA`）+ `/_s/<sid>/` 无 Cookie 路径会话 + 沙箱 `serviceWorker` 降级桩 + 已鉴权会话动态重写 JS/CSS `basename` 与静态资源前缀及 3xx `Location`」替代任何宽松 CORS 妥协，经真实 Chrome Headless CDP 验证 `#root` 完整渲染且维持同等抗跨站/抗 DNS Rebinding 强度。
 - 非白名单 `Origin` / DNS Rebinding `Host` 拦截率：**100%**（`403`）。
 - 无令牌 `Origin: null` 拦截率：**100%**（预检 `403` / 请求 `401`）；未鉴权访问 `/webui/` / `/_s/<bad>/` / SSE / WS 拦截率：**100%**（`401`，0 次 JWT 注入）；票据重放拦截率：**100%**（`401`）。
 - 侧栏沙箱 `iframe` 零手输 Token 免密进入成功率：**100%**；冷启动 45s 内重复拉起率：**0%**。

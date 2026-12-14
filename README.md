@@ -6,7 +6,7 @@
 
 **把 NapCat 真正融进 AstrBot：机器人页面直接扫码登录 QQ + 自动配通 OneBot v11 + 侧栏内嵌完整 NapCat 控制台**
 
-[![Version](https://img.shields.io/badge/version-v2.0.1-3b82f6?style=flat-square)](https://github.com/zjj1280637679-ship-it/astrbot_plugin_napcat_panel/releases/tag/v2.0.1)
+[![Version](https://img.shields.io/badge/version-v2.0.2-3b82f6?style=flat-square)](https://github.com/zjj1280637679-ship-it/astrbot_plugin_napcat_panel/releases/tag/v2.0.2)
 [![AstrBot](https://img.shields.io/badge/AstrBot-%3E%3D4.0.0-10b981?style=flat-square)](https://github.com/AstrBotDevs/AstrBot)
 [![Platform](https://img.shields.io/badge/Platform-aiocqhttp%20%2F%20OneBot%20v11-8b5cf6?style=flat-square)](https://github.com/zjj1280637679-ship-it/astrbot_plugin_napcat_panel)
 [![LLM Tools](https://img.shields.io/badge/LLM%20Tools-0%20占用-f59e0b?style=flat-square)](#核心架构与工作流)

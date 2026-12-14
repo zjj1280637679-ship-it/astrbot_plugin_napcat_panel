@@ -6,6 +6,7 @@ import hmac
 import importlib
 import json
 import os
+import re
 import secrets
 import subprocess
 import time
@@ -65,6 +66,20 @@ def _build_sandbox_shim(preloaded_credential: str = "", session_token: str = "")
     try {{ Object.defineProperty(document, "cookie", {{ get: function () {{ return ""; }}, set: function () {{}}, configurable: true }}); }} catch (__) {{}}
   }}
   try {{
+    void navigator.serviceWorker;
+  }} catch (_) {{
+    var swStub = {{
+      register: function () {{ return Promise.resolve({{ unregister: function () {{ return Promise.resolve(true); }}, update: function () {{ return Promise.resolve(); }} }}); }},
+      getRegistrations: function () {{ return Promise.resolve([]); }},
+      getRegistration: function () {{ return Promise.resolve(undefined); }},
+      addEventListener: function () {{}},
+      removeEventListener: function () {{}},
+      ready: new Promise(function () {{}})
+    }};
+    try {{ Object.defineProperty(navigator, "serviceWorker", {{ get: function () {{ return swStub; }}, configurable: true }}); }} catch (__) {{}}
+    try {{ Object.defineProperty(Navigator.prototype, "serviceWorker", {{ get: function () {{ return swStub; }}, configurable: true }}); }} catch (__) {{}}
+  }}
+  try {{
     var origPush = history.pushState.bind(history);
     var origReplace = history.replaceState.bind(history);
     history.pushState = function (s, t, u) {{ try {{ return origPush(s, t, u); }} catch (_) {{}} }};
@@ -96,8 +111,19 @@ def _build_sandbox_shim(preloaded_credential: str = "", session_token: str = "")
         var hdrs = new Headers(init.headers || (input instanceof Request ? input.headers : undefined) || {{}});
         if (!hdrs.has("X-NapCat-Session")) hdrs.set("X-NapCat-Session", proxySid);
         init.headers = hdrs;
+        init.credentials = "omit";
         if (typeof input === "string") {{
           return origFetch(rewritePathUrl(input), init);
+        }}
+        if (typeof URL !== "undefined" && input instanceof URL) {{
+          return origFetch(rewritePathUrl(input.toString()), init);
+        }}
+        if (typeof Request !== "undefined" && input instanceof Request) {{
+          var nextUrl = rewritePathUrl(input.url);
+          if (nextUrl !== input.url) {{
+            return origFetch(new Request(nextUrl, input), init);
+          }}
+          return origFetch(input, init);
         }}
         return origFetch(input, init);
       }};
@@ -163,7 +189,7 @@ def _hidden_popen(cmd: list[str], cwd: str, env: dict[str, str] | None = None) -
     "astrbot_plugin_napcat_panel",
     "zjj1280637679-ship-it",
     "在 AstrBot 创建机器人里直接扫码登录 NapCat QQ（自动配通 OneBot v11 反向 WS），并在侧栏内嵌完整 NapCat 控制台",
-    "2.0.1",
+    "2.0.2",
 )
 class NapCatPanelPlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig | None = None) -> None:
@@ -356,7 +382,7 @@ class NapCatPanelPlugin(Star):
                         {
                             "Access-Control-Allow-Origin": "null",
                             "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, PATCH, OPTIONS",
-                            "Access-Control-Allow-Headers": "Content-Type, Authorization, X-NapCat-Ctrl-Token, X-NapCat-Session",
+                            "Access-Control-Allow-Headers": "Accept, Content-Type, Authorization, X-NapCat-Ctrl-Token, X-NapCat-Session, X-Requested-With, Cache-Control, Pragma, Accept-Language, Last-Event-ID",
                         }
                     )
                     return web.Response(status=204, headers=cors_headers)
@@ -615,9 +641,15 @@ class NapCatPanelPlugin(Star):
                         "last-modified",
                     )
                 }
+                embed_sid = self._proxy_session_id if path_sid else ""
+                if embed_sid and 300 <= upstream.status < 400:
+                    for hk in list(resp_headers.keys()):
+                        if hk.lower() == "location":
+                            loc_val = resp_headers[hk]
+                            if loc_val == "/webui" or loc_val.startswith("/webui/"):
+                                resp_headers[hk] = f"/_s/{embed_sid}{loc_val}"
                 if "text/html" in ctype:
                     cred = await self._fetch_napcat_credential()
-                    embed_sid = self._proxy_session_id if path_sid else ""
                     shim = _build_sandbox_shim(cred, session_token=embed_sid)
                     html = raw.decode("utf-8", errors="replace")
                     if embed_sid:
@@ -636,6 +668,28 @@ class NapCatPanelPlugin(Star):
                     html_hdrs["Cache-Control"] = "no-store, no-cache, must-revalidate"
                     html_hdrs["Referrer-Policy"] = "no-referrer"
                     return web.Response(status=upstream.status, text=html, content_type="text/html", headers=html_hdrs)
+
+                if embed_sid and any(t in ctype for t in ("javascript", "ecmascript", "text/css")):
+                    asset_txt = raw.decode("utf-8", errors="replace")
+                    asset_txt = re.sub(
+                        r'basename\s*:\s*(["\'])/webui(/?)\1',
+                        lambda m: f'basename:{m.group(1)}/_s/{embed_sid}/webui{m.group(2)}{m.group(1)}',
+                        asset_txt,
+                    )
+                    asset_txt = re.sub(
+                        r'(["\'])/webui/\1',
+                        lambda m: f'{m.group(1)}/_s/{embed_sid}/webui/{m.group(1)}',
+                        asset_txt,
+                    )
+                    asset_txt = re.sub(
+                        r'(["\'\(])/webui/(assets|fonts|images|img|icons|static|favicon|logo)',
+                        lambda m: f'{m.group(1)}/_s/{embed_sid}/webui/{m.group(2)}',
+                        asset_txt,
+                    )
+                    asset_hdrs = {k: v for k, v in resp_headers.items() if k.lower() not in ("content-type", "cache-control")}
+                    asset_hdrs["Cache-Control"] = "no-store"
+                    media_type = ctype.split(";", 1)[0].strip() or "application/javascript"
+                    return web.Response(status=upstream.status, text=asset_txt, content_type=media_type, headers=asset_hdrs)
 
                 return web.Response(status=upstream.status, body=raw, headers=resp_headers)
         except Exception as exc:
