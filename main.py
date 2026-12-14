@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac
+import importlib
 import json
 import os
 import secrets
@@ -17,6 +18,11 @@ from aiohttp import web
 
 from astrbot.api import AstrBotConfig, logger
 from astrbot.api.star import Context, Star, register
+
+from . import napcat_qr_adapter as _napcat_qr_mod
+
+_napcat_qr_mod = importlib.reload(_napcat_qr_mod)
+_napcat_qr_mod.register_napcat_qr_adapter()
 
 def _build_sandbox_shim(preloaded_credential: str = "") -> str:
     cred_js = json.dumps(json.dumps(preloaded_credential)) if preloaded_credential else "null"
@@ -89,8 +95,8 @@ def _hidden_popen(cmd: list[str], cwd: str, env: dict[str, str] | None = None) -
 @register(
     "astrbot_plugin_napcat_panel",
     "zjj1280637679-ship-it",
-    "在 AstrBot WebUI 内嵌官方 NapCat 控制台独立看板，并支持随 AstrBot 静默启动/一键重启 NapCat",
-    "1.0.0",
+    "在 AstrBot 创建机器人里直接扫码登录 NapCat QQ（自动配通 OneBot v11 反向 WS），并在侧栏内嵌完整 NapCat 控制台",
+    "2.0.0",
 )
 class NapCatPanelPlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig | None = None) -> None:
@@ -431,6 +437,7 @@ class NapCatPanelPlugin(Star):
             return web.json_response({"ok": False, "error": f"NapCat upstream error: {exc}"}, status=502)
 
     async def initialize(self) -> None:
+        _napcat_qr_mod.register_napcat_qr_adapter()
         if self._http_client is None or self._http_client.closed:
             self._http_client = aiohttp.ClientSession(auto_decompress=True)
         if self._runner is None:
@@ -444,6 +451,7 @@ class NapCatPanelPlugin(Star):
             asyncio.create_task(self._start_napcat())
 
     async def terminate(self) -> None:
+        _napcat_qr_mod.unregister_napcat_qr_adapter()
         if self._runner is not None:
             await self._runner.cleanup()
             self._runner = None
