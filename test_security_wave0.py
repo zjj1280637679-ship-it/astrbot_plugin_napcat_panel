@@ -1,0 +1,177 @@
+from __future__ import annotations
+
+import hashlib
+from pathlib import Path
+import sys
+import unittest
+from unittest.mock import AsyncMock, MagicMock
+
+from aiohttp import web
+from aiohttp.test_utils import AioHTTPTestCase, TestServer
+
+PLUGIN_DIR = Path(__file__).resolve().parent
+PLUGINS_PARENT = PLUGIN_DIR.parent
+ASTRBOT_CORE = PLUGIN_DIR.parents[2]
+for p in (str(ASTRBOT_CORE), str(PLUGINS_PARENT)):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
+from astrbot_plugin_napcat_panel.main import NapCatPanelPlugin  # noqa: E402
+
+
+class TestNapCatPanelWave0Security(AioHTTPTestCase):
+    async def get_application(self):
+        # Start a local mock NapCat upstream server
+        upstream_app = web.Application()
+        upstream_app.router.add_get(
+            "/webui/",
+            lambda _r: web.Response(text="<html><head></head><body>NapCatMock</body></html>", content_type="text/html"),
+        )
+        upstream_app.router.add_get(
+            "/api/events",
+            lambda _r: web.Response(text="data: ok\n\n", content_type="text/event-stream"),
+        )
+        self._upstream = TestServer(upstream_app)
+        await self._upstream.start_server()
+        upstream_url = f"http://127.0.0.1:{self._upstream.port}"
+
+        ctx = MagicMock()
+        self.plugin = NapCatPanelPlugin(
+            ctx,
+            {
+                "webui_url": upstream_url,
+                "control_port": 8131,
+                "skip_local_auth_sync": True,
+            },
+        )
+        self.plugin._read_napcat_token = lambda: "mock_webui_token_12345"  # type: ignore[method-assign]
+        self.plugin._fetch_napcat_credential = AsyncMock(return_value="mock_jwt_cred_xyz")  # type: ignore[method-assign]
+        app = self.plugin._build_control_app()
+        return app
+
+    async def tearDownAsync(self) -> None:
+        if self.plugin._http_client and not self.plugin._http_client.closed:
+            await self.plugin._http_client.close()
+        await self._upstream.close()
+        await super().tearDownAsync()
+
+    def _valid_host(self) -> str:
+        return f"127.0.0.1:{self.plugin.control_port}"
+
+    async def test_01_dns_rebinding_host_and_evil_origin_blocked(self) -> None:
+        # 1) DNS Rebinding Host -> 403
+        r_host = await self.client.get("/webui/", headers={"Host": "evil.attacker.com:8131"})
+        self.assertEqual(r_host.status, 403)
+        self.plugin._fetch_napcat_credential.assert_not_awaited()
+
+        # 2) Evil Origin on OPTIONS & GET -> 403, no PNA header
+        r_opt = await self.client.options(
+            "/_ncpanel/status",
+            headers={"Host": self._valid_host(), "Origin": "https://evil.example.com"},
+        )
+        self.assertEqual(r_opt.status, 403)
+        self.assertNotIn("Access-Control-Allow-Private-Network", r_opt.headers)
+        self.assertNotIn("Access-Control-Allow-Origin", r_opt.headers)
+
+        # 3) Evil Origin on WebSocket upgrade -> 403
+        r_ws = await self.client.get(
+            "/ws",
+            headers={
+                "Host": self._valid_host(),
+                "Origin": "https://evil.example.com",
+                "Upgrade": "websocket",
+                "Connection": "Upgrade",
+            },
+        )
+        self.assertEqual(r_ws.status, 403)
+
+    async def test_02_unauthenticated_proxy_blocked_and_zero_jwt_leak(self) -> None:
+        r_web = await self.client.get("/webui/", headers={"Host": self._valid_host()})
+        self.assertEqual(r_web.status, 401)
+        self.plugin._fetch_napcat_credential.assert_not_awaited()
+
+        r_sse = await self.client.get("/api/events", headers={"Host": self._valid_host()})
+        self.assertEqual(r_sse.status, 401)
+
+    async def test_03_ticket_bootstrap_replay_protection_and_normal_session(self) -> None:
+        # 1) Mint single-use ticket with valid ctrl token
+        r_tkt = await self.client.post(
+            "/_ncpanel/session_ticket",
+            headers={
+                "Host": self._valid_host(),
+                "Origin": "http://127.0.0.1:6185",
+                "X-NapCat-Ctrl-Token": self.plugin._ctrl_token,
+            },
+        )
+        self.assertEqual(r_tkt.status, 200)
+        self.assertEqual(r_tkt.headers.get("Access-Control-Allow-Origin"), "http://127.0.0.1:6185")
+        self.assertNotIn("Access-Control-Allow-Private-Network", r_tkt.headers)
+        ticket = (await r_tkt.json())["ticket"]
+
+        # 2) Redeem ticket -> 302 + HttpOnly SameSite=Lax cookie
+        r_enter = await self.client.get(
+            f"/_ncpanel/enter?ticket={ticket}",
+            headers={"Host": self._valid_host()},
+            allow_redirects=False,
+        )
+        self.assertEqual(r_enter.status, 302)
+        self.assertEqual(r_enter.headers.get("Location"), "/webui/")
+        set_cookie = r_enter.headers.get("Set-Cookie", "")
+        self.assertIn("_ncpanel_sid=", set_cookie)
+        self.assertIn("HttpOnly", set_cookie)
+        self.assertIn("SameSite=Lax", set_cookie)
+
+        # 3) Replay same ticket -> 401
+        r_replay = await self.client.get(
+            f"/_ncpanel/enter?ticket={ticket}",
+            headers={"Host": self._valid_host()},
+            allow_redirects=False,
+        )
+        self.assertEqual(r_replay.status, 401)
+
+        # 4) Authenticated session accesses /webui/ -> 200 with injected JWT shim
+        r_ok = await self.client.get("/webui/", headers={"Host": self._valid_host()})
+        self.assertEqual(r_ok.status, 200)
+        body = await r_ok.text()
+        self.assertIn("mock_jwt_cred_xyz", body)
+
+        # 5) SSE with authenticated session + allowed Origin -> 200, no PNA header
+        r_sse = await self.client.get(
+            "/api/events",
+            headers={"Host": self._valid_host(), "Origin": "http://127.0.0.1:6185"},
+        )
+        self.assertEqual(r_sse.status, 200)
+        self.assertNotIn("Access-Control-Allow-Private-Network", r_sse.headers)
+
+    async def test_04_status_omits_raw_token_and_skip_local_auth_sync(self) -> None:
+        la_path = PLUGIN_DIR / "views" / "dashboard" / "local_auth.js"
+        h_before = hashlib.sha256(la_path.read_bytes()).hexdigest() if la_path.exists() else None
+
+        r_st = await self.client.get(
+            "/_ncpanel/status",
+            headers={
+                "Host": self._valid_host(),
+                "X-NapCat-Ctrl-Token": self.plugin._ctrl_token,
+            },
+        )
+        self.assertEqual(r_st.status, 200)
+        st_data = await r_st.json()
+        self.assertTrue(st_data["has_token"])
+        self.assertNotIn("webui_token", st_data)
+
+        r_rev = await self.client.post(
+            "/_ncpanel/reveal_token",
+            headers={
+                "Host": self._valid_host(),
+                "X-NapCat-Ctrl-Token": self.plugin._ctrl_token,
+            },
+        )
+        self.assertEqual(r_rev.status, 200)
+        self.assertEqual((await r_rev.json())["webui_token"], "mock_webui_token_12345")
+
+        h_after = hashlib.sha256(la_path.read_bytes()).hexdigest() if la_path.exists() else None
+        self.assertEqual(h_before, h_after)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

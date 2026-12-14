@@ -8,6 +8,7 @@ import json
 import os
 import secrets
 import subprocess
+import time
 import webbrowser
 from pathlib import Path
 from typing import Any
@@ -112,10 +113,13 @@ class NapCatPanelPlugin(Star):
         self.control_port = int(self.config.get("control_port") or 8131)
 
         self._ctrl_token = "nc_loc_" + secrets.token_urlsafe(24)
+        self._proxy_session_id = "nc_sid_" + secrets.token_urlsafe(24)
+        self._tickets: dict[str, float] = {}
         self._runner: web.AppRunner | None = None
         self._site: web.TCPSite | None = None
         self._http_client: aiohttp.ClientSession | None = None
-        self._sync_local_auth_js()
+        if not bool(self.config.get("skip_local_auth_sync", False)):
+            self._sync_local_auth_js()
         logger.info(
             f"[napcat_panel] Initialized (WebUI={self.webui_url}, control=127.0.0.1:{self.control_port}, auto_start={self.auto_start_napcat})"
         )
@@ -217,23 +221,66 @@ class NapCatPanelPlugin(Star):
             await asyncio.sleep(1.5)
         return await self._start_napcat()
 
+    def _is_allowed_host(self, host_header: str) -> bool:
+        h = (host_header or "").strip().lower()
+        allowed = {
+            f"127.0.0.1:{self.control_port}",
+            f"localhost:{self.control_port}",
+            f"[::1]:{self.control_port}",
+        }
+        return h in allowed
+
+    @staticmethod
+    def _is_allowed_origin(origin: str) -> bool:
+        raw = (origin or "").strip().lower().rstrip("/")
+        if not raw:
+            return True
+        from urllib.parse import urlsplit
+        p = urlsplit(raw)
+        if p.scheme not in ("http", "https"):
+            return False
+        host = (p.hostname or "").lower()
+        return host in ("127.0.0.1", "localhost", "::1", "tauri.localhost")
+
+    def _has_valid_proxy_session(self, request: web.Request) -> bool:
+        sid = (request.cookies.get("_ncpanel_sid") or "").strip()
+        return bool(sid and hmac.compare_digest(sid, self._proxy_session_id))
+
     def _build_control_app(self) -> web.Application:
         @web.middleware
         async def _cors_and_auth(request: web.Request, handler: Any) -> web.StreamResponse:
-            req_origin = request.headers.get("Origin")
-            req_hdrs = request.headers.get("Access-Control-Request-Headers") or "Authorization, X-NapCat-Ctrl-Token, Content-Type, Accept"
-            cors_headers = {
-                "Access-Control-Allow-Origin": req_origin if req_origin else "*",
-                "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, PATCH, OPTIONS",
-                "Access-Control-Allow-Headers": req_hdrs,
-                "Access-Control-Allow-Private-Network": "true",
-                "Vary": "Origin",
-            }
+            # 1. DNS Rebinding defense: strict loopback Host whitelist
+            if not self._is_allowed_host(request.headers.get("Host", "")):
+                return web.json_response({"ok": False, "error": "Forbidden host"}, status=403)
+
+            # 2. Strict loopback Origin whitelist (no arbitrary Origin reflection, no PNA header)
+            req_origin = (request.headers.get("Origin") or "").strip()
+            if req_origin and not self._is_allowed_origin(req_origin):
+                return web.json_response({"ok": False, "error": "Forbidden origin"}, status=403)
+
+            cors_headers: dict[str, str] = {"Vary": "Origin"}
             if req_origin:
-                cors_headers["Access-Control-Allow-Credentials"] = "true"
+                req_hdrs = (
+                    request.headers.get("Access-Control-Request-Headers")
+                    or "Authorization, X-NapCat-Ctrl-Token, Content-Type, Accept"
+                )
+                cors_headers.update(
+                    {
+                        "Access-Control-Allow-Origin": req_origin,
+                        "Access-Control-Allow-Credentials": "true",
+                        "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, PATCH, OPTIONS",
+                        "Access-Control-Allow-Headers": req_hdrs,
+                    }
+                )
+
             if request.method == "OPTIONS":
                 return web.Response(status=204, headers=cors_headers)
-            if request.path.startswith("/_ncpanel/"):
+
+            # 3. Route-specific authentication
+            if request.path == "/_ncpanel/enter":
+                # Single-use ticket redemption endpoint (validated inside handler)
+                pass
+            elif request.path.startswith("/_ncpanel/"):
                 tok = (
                     request.headers.get("X-NapCat-Ctrl-Token")
                     or request.query.get("token")
@@ -241,6 +288,15 @@ class NapCatPanelPlugin(Star):
                 ).strip()
                 if not hmac.compare_digest(tok, self._ctrl_token):
                     return web.json_response({"ok": False, "error": "Unauthorized"}, status=401, headers=cors_headers)
+            else:
+                # Proxy plane /{tail:.*} (HTTP / SSE / WebSocket): require authenticated HttpOnly session cookie
+                if not self._has_valid_proxy_session(request):
+                    return web.json_response(
+                        {"ok": False, "error": "Proxy session required"},
+                        status=401,
+                        headers=cors_headers,
+                    )
+
             resp = await handler(request)
             if isinstance(resp, web.StreamResponse) and not isinstance(resp, web.WebSocketResponse) and not resp.prepared:
                 for k, v in cors_headers.items():
@@ -249,6 +305,9 @@ class NapCatPanelPlugin(Star):
 
         app = web.Application(client_max_size=64 * 1024 * 1024, middlewares=[_cors_and_auth])
         app.router.add_get("/_ncpanel/status", self._handle_status)
+        app.router.add_post("/_ncpanel/session_ticket", self._handle_session_ticket)
+        app.router.add_get("/_ncpanel/enter", self._handle_enter)
+        app.router.add_post("/_ncpanel/reveal_token", self._handle_reveal_token)
         app.router.add_post("/_ncpanel/start", self._handle_start)
         app.router.add_post("/_ncpanel/restart", self._handle_restart)
         app.router.add_post("/_ncpanel/open_browser", self._handle_open_browser)
@@ -282,25 +341,45 @@ class NapCatPanelPlugin(Star):
         online = await self._is_napcat_online()
         nc_tok = self._read_napcat_token()
         proxy_base = f"http://127.0.0.1:{self.control_port}"
-        # Proxy /webui/ injects the live Credential straight into memory localStorage — no web_login redirect needed!
-        proxy_login_url = f"{proxy_base}/webui/"
-        direct_login_url = (
-            f"{self.webui_url}/webui/web_login?token={quote(nc_tok)}"
-            if nc_tok
-            else f"{self.webui_url}/webui/"
-        )
         return web.json_response(
             {
                 "ok": True,
                 "online": online,
                 "webui_url": f"{proxy_base}/webui/",
-                "auto_login_url": proxy_login_url,
-                "direct_login_url": direct_login_url,
                 "has_token": bool(nc_tok),
-                "webui_token": nc_tok,
                 "bot_qq": self.bot_qq,
             }
         )
+
+    async def _handle_session_ticket(self, _request: web.Request) -> web.Response:
+        """Mint a 30s single-use ticket for iframe bootstrap into /_ncpanel/enter."""
+        now = time.monotonic()
+        self._tickets = {k: exp for k, exp in self._tickets.items() if exp > now}
+        ticket = "nc_tkt_" + secrets.token_urlsafe(24)
+        self._tickets[ticket] = now + 30.0
+        return web.json_response({"ok": True, "ticket": ticket, "expires_in": 30})
+
+    async def _handle_enter(self, request: web.Request) -> web.Response:
+        """Redeem a single-use ticket, set HttpOnly SameSite=Lax proxy cookie, and redirect to /webui/."""
+        ticket = (request.query.get("ticket") or "").strip()
+        now = time.monotonic()
+        exp = self._tickets.pop(ticket, None)
+        if exp is None or exp <= now:
+            return web.json_response({"ok": False, "error": "Invalid or expired ticket"}, status=401)
+        resp = web.HTTPFound(location="/webui/")
+        resp.set_cookie(
+            "_ncpanel_sid",
+            self._proxy_session_id,
+            httponly=True,
+            samesite="Lax",
+            path="/",
+        )
+        return resp
+
+    async def _handle_reveal_token(self, _request: web.Request) -> web.Response:
+        """Explicit on-demand token retrieval (authenticated via X-NapCat-Ctrl-Token)."""
+        nc_tok = self._read_napcat_token()
+        return web.json_response({"ok": True, "has_token": bool(nc_tok), "webui_token": nc_tok})
 
     async def _handle_start(self, _request: web.Request) -> web.Response:
         return web.json_response(await self._start_napcat())
@@ -385,14 +464,14 @@ class NapCatPanelPlugin(Star):
             ) as upstream:
                 ctype = (upstream.headers.get("Content-Type") or "").lower()
                 if "text/event-stream" in ctype:
-                    req_origin = request.headers.get("Origin")
+                    req_origin = (request.headers.get("Origin") or "").strip()
                     sse_hdrs = {
                         "Content-Type": upstream.headers.get("Content-Type", "text/event-stream"),
                         "Cache-Control": "no-cache",
-                        "Access-Control-Allow-Origin": req_origin if req_origin else "*",
-                        "Access-Control-Allow-Private-Network": "true",
+                        "Vary": "Origin",
                     }
-                    if req_origin:
+                    if req_origin and self._is_allowed_origin(req_origin):
+                        sse_hdrs["Access-Control-Allow-Origin"] = req_origin
                         sse_hdrs["Access-Control-Allow-Credentials"] = "true"
                     resp = web.StreamResponse(status=upstream.status, headers=sse_hdrs)
                     await resp.prepare(request)

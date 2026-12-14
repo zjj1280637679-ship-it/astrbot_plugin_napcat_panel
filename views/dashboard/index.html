@@ -101,7 +101,20 @@
 
 <script src="./local_auth.js"></script>
 <script>
-const CTRL_BASE = (window.__NAPCAT_CTRL_BASE__ || "http://127.0.0.1:8131").replace(/\/+$/, "");
+const RAW_CTRL_BASE = (window.__NAPCAT_CTRL_BASE__ || "http://127.0.0.1:8131").replace(/\/+$/, "");
+const CTRL_BASE = (() => {
+  try {
+    const u = new URL(RAW_CTRL_BASE);
+    const curHost = (window.location.hostname || "").toLowerCase();
+    // Match current loopback hostname (localhost vs 127.0.0.1) so SameSite=Lax session cookie stays Same-Site!
+    if (curHost === "localhost" || curHost === "127.0.0.1") {
+      u.hostname = curHost;
+    }
+    return u.origin;
+  } catch (_) {
+    return RAW_CTRL_BASE;
+  }
+})();
 const CTRL_TOK = window.__NAPCAT_CTRL_TOKEN__ || "";
 let STATE = {
   online: false,
@@ -128,13 +141,22 @@ async function ctrlApi(path, method = "GET") {
   if (!res.ok) throw new Error(data.detail || data.error || ("HTTP " + res.status));
   return data;
 }
-function loadFrame(useAutoLogin = true, manual = false) {
+async function loadFrame(useAutoLogin = true, manual = false) {
   const frame = document.getElementById("ncFrame");
-  const target = (useAutoLogin && STATE.auto_login_url) ? STATE.auto_login_url : STATE.webui_url;
-  const bust = (target.includes("?") ? "&" : "?") + "_t=" + Date.now();
-  frame.src = target + bust;
   LOADED_ONCE = true;
   if (manual) toast("正在免密载入 NapCat 控制台...");
+  try {
+    const t = await ctrlApi("/session_ticket", "POST");
+    if (t && t.ticket) {
+      frame.src = CTRL_BASE + "/_ncpanel/enter?ticket=" + encodeURIComponent(t.ticket);
+      return;
+    }
+  } catch (e) {
+    if (manual) toast("换取免密票据失败: " + e.message);
+  }
+  const target = STATE.webui_url || (CTRL_BASE + "/webui/");
+  const bust = (target.includes("?") ? "&" : "?") + "_t=" + Date.now();
+  frame.src = target + bust;
 }
 function reloadFrame() {
   loadFrame(true);
@@ -144,14 +166,15 @@ async function openExternal() {
     await ctrlApi("/open_browser", "POST");
     toast("已在系统默认浏览器中打开 NapCat");
   } catch (e) {
-    try { window.open(STATE.direct_login_url || STATE.webui_url, "_blank"); } catch (_) {}
+    try { window.open(STATE.webui_url, "_blank"); } catch (_) {}
   }
 }
-function copyToken() {
-  if (!STATE.webui_token) return toast("未读取到 WebUI Token");
+async function copyToken() {
   try {
-    navigator.clipboard.writeText(STATE.webui_token).then(() => toast("已复制 NapCat WebUI Token")).catch(() => toast("浏览器拒绝剪贴板写入"));
-  } catch (_) { toast("剪贴板不可用"); }
+    const r = await ctrlApi("/reveal_token", "POST");
+    if (!r || !r.webui_token) return toast("未读取到 WebUI Token");
+    navigator.clipboard.writeText(r.webui_token).then(() => toast("已复制 NapCat WebUI Token")).catch(() => toast("浏览器拒绝剪贴板写入"));
+  } catch (e) { toast("读取 Token 失败: " + e.message); }
 }
 function renderState() {
   const sp = document.getElementById("statusPill");
