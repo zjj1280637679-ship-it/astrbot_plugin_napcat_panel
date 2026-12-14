@@ -21,11 +21,13 @@
 - 严格 `Host` 白名单（`127.0.0.1:{port}` / `localhost:{port}` / `[::1]:{port}`）防御 DNS Rebinding。
 - 严格 loopback `Origin` 白名单覆盖中间件、SSE 与 WebSocket 握手；全局移除 `Access-Control-Allow-Private-Network: true`。
 - 前端按当前 `window.location.hostname` 对齐代理 host（`localhost`→`localhost`、`127.0.0.1`→`127.0.0.1`），规避跨站 `SameSite=Lax` Cookie 丢失。
+- `napcat_qr` 自动拉起采用 `asyncio.Lock` + 45s 单调时钟冷却 + 进程存活检测，杜绝 2.5s 轮询在冷启动期间重复多开；`_ws_connected` 在离线/登出/`run()` 退出/`terminate()` 复位 `False`，并在 `get_stats()` 实时核对 `aiocqhttp` `_wsr_api_clients`/`_wsr_event_clients`。
 
-## 5. SLO / 量化验收指标
+## 5. 补丁 vs 改机制 ADR & SLO / 量化验收指标
+- **ADR（Gate 0B）**：Wave 0 采用轻量票据-Cookie 会话机制根治跨域窃密并补偿零手输体验；Wave 3 对冷启动防多开与 `_ws_connected` 状态机坚持精准补丁（不引入外部守护进程框架），保持与既有 `AiocqhttpAdapter` 100% 兼容。
 - 非白名单 `Origin` / DNS Rebinding `Host` 拦截率：**100%**（`403`）。
 - 未鉴权访问 `/webui/` / SSE / WS 拦截率：**100%**（`401`，0 次 JWT 注入）；票据重放拦截率：**100%**（`401`）。
-- 侧栏 iframe 零手输 Token 免密进入成功率：**100%**。
+- 侧栏 iframe 零手输 Token 免密进入成功率：**100%**；冷启动 45s 内重复拉起率：**0%**。
 
 ## 6. 测试隔离要求
 - `NapCatPanelPlugin.__init__` 支持 `skip_local_auth_sync=True`，单测运行期间绝不覆写生产 `views/dashboard/local_auth.js`。

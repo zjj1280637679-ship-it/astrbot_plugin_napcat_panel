@@ -172,6 +172,48 @@ class TestNapCatPanelWave0Security(AioHTTPTestCase):
         h_after = hashlib.sha256(la_path.read_bytes()).hexdigest() if la_path.exists() else None
         self.assertEqual(h_before, h_after)
 
+    async def test_05_qr_adapter_launch_cooldown_and_ws_connected_reset(self) -> None:
+        import asyncio
+        import tempfile
+        from unittest.mock import patch
+        from astrbot_plugin_napcat_panel import napcat_qr_adapter as qr_mod
+
+        with tempfile.TemporaryDirectory() as td_str:
+            td = Path(td_str)
+            (td / "NapCatWinBootMain.exe").write_bytes(b"stub")
+            adapter = qr_mod.NapCatQRAdapter(
+                {
+                    "id": "test_qr",
+                    "napcat_shell_dir": str(td),
+                    "auto_start_napcat": True,
+                },
+                {},
+                asyncio.Queue(),
+            )
+            adapter._is_napcat_process_running = lambda: False  # type: ignore[method-assign]
+            launched = []
+
+            def _fake_popen(cmd, cwd, env=None):
+                launched.append(cmd)
+                return None
+
+            with patch.object(qr_mod, "_hidden_popen", side_effect=_fake_popen):
+                ok1 = await adapter._maybe_launch_napcat()
+                ok2 = await adapter._maybe_launch_napcat()
+            self.assertTrue(ok1)
+            self.assertFalse(ok2)
+            self.assertEqual(len(launched), 1)
+
+            # _ws_connected live reflection & terminate reset
+            adapter.bot._wsr_api_clients = {"10001": object()}
+            self.assertTrue(adapter.get_stats()["napcat_qr"]["ws_connected"])
+            adapter.bot._wsr_api_clients = {}
+            adapter.bot._wsr_event_clients = set()
+            self.assertFalse(adapter.get_stats()["napcat_qr"]["ws_connected"])
+            adapter._ws_connected = True
+            await adapter.terminate()
+            self.assertFalse(adapter._ws_connected)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

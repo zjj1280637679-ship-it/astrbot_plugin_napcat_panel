@@ -79,7 +79,7 @@
 ### 第三步：随时在左侧栏「NapCat猫窝」免密打开完整官方控制台
 
 想看 NapCat 实时日志、手动改插件或查看好友/群列表？直接点左侧栏 **扩展功能 → `NapCat猫窝`** 即可：
-- **彻底解决沙箱白屏**：内置 `127.0.0.1:8131` 环回反向代理，自动注入轻量内存 `localStorage` / `sessionStorage` / `cookie` / `history` 垫片，完美兼容 AstrBot 桌面端 Launcher (`Origin: null`) iframe 沙箱，并完整转发 WebSocket 与 SSE 日志流；
+- **彻底解决沙箱白屏**：内置 `127.0.0.1:8131` 环回反向代理，自动注入轻量内存 `localStorage` / `sessionStorage` / `cookie` / `history` 垫片，通过同 Site 单次票据换取 `HttpOnly; SameSite=Lax` 会话 Cookie 稳定兼容 AstrBot 桌面端与浏览器 iframe 沙箱，并完整转发 WebSocket 与 SSE 日志流；
 - **免手输 Token 自动登录**：代理层自动换取 `Credential` JWT 并预置进会话，点开即直达后台；
 - **无黑框静默启停**：顶栏实时显示 NapCat 在线状态，支持一键启动、无黑框重启与浏览器外开。
 
@@ -117,8 +117,9 @@
 
 ## 安全设计与开源边界
 
-- **严格环回隔离**：内嵌沙箱代理与进程控制服务仅绑定 `127.0.0.1`，绝不向局域网或公网暴露；
-- **动态控制令牌**：每次插件启动时随机生成 `X-NapCat-Ctrl-Token`，所有启停控制接口均执行恒定时间签名比对（`hmac.compare_digest`）；
+- **严格环回与白名单隔离**：内嵌沙箱代理与进程控制服务仅绑定 `127.0.0.1`，强制 `Host` 白名单防 DNS Rebinding、强制 loopback/Tauri `Origin` 白名单覆盖 HTTP/SSE/WS 并禁用 `Origin: null` 与 `Access-Control-Allow-Private-Network: true`；
+- **单次票据免密会话 + 最小暴露**：每次启动随机生成 `X-NapCat-Ctrl-Token`（恒定时间 `hmac.compare_digest` 比对），前端自动换取 30s 单次票据种 `HttpOnly; SameSite=Lax` Cookie 免密进入代理面（未鉴权访问 `/{tail:.*}` 一律 `401` 且零 JWT 注入）；Token 复制按需走 `POST /_ncpanel/reveal_token`；
+- **冷启动防多开保护**：`napcat_qr` 自动拉起内置 `asyncio.Lock` + 45s 冷却 + 进程存活检测，避免 NapCat 冷启动期间重复多开；
 - **零隐私硬编码**：所有默认配置均留空或使用环回占位值，运行时临时凭据文件（`views/dashboard/local_auth.js`）均已纳入 `.gitignore`。
 
 ## 安装方式

@@ -277,6 +277,9 @@ class NapCatQRAdapter(AiocqhttpAdapter):
         self._credential: str = ""
         self._quick_login_attempted: bool = False
         self._last_qr_refresh_ts: float = 0.0
+        self._last_launch_ts: float = 0.0
+        self._launch_cooldown_s: float = 45.0
+        self._launch_lock = asyncio.Lock()
         self._supervisor_stop = asyncio.Event()
         self._supervisor_task: asyncio.Task[Any] | None = None
 
@@ -354,31 +357,57 @@ class NapCatQRAdapter(AiocqhttpAdapter):
                 return await resp.json()
         return None
 
-    async def _maybe_launch_napcat(self) -> None:
-        if not self.auto_start_napcat or not self.napcat_shell_dir:
-            return
-        boot_exe = self.napcat_shell_dir / "NapCatWinBootMain.exe"
-        if not boot_exe.exists():
-            return
-        qq_exe = self.napcat_shell_dir / "QQ.exe"
-        hook_dll = self.napcat_shell_dir / "NapCatWinBootHook.dll"
-        env = dict(os.environ)
-        napcat_dirs = list((self.napcat_shell_dir / "versions").glob("*/resources/app/napcat"))
-        if napcat_dirs:
-            nd = napcat_dirs[0]
-            env["NAPCAT_PATCH_PACKAGE"] = str(nd / "qqnt.json")
-            env["NAPCAT_LOAD_PATH"] = str(nd / "loadNapCat.js")
-            env["NAPCAT_INJECT_PATH"] = str(hook_dll)
-            env["NAPCAT_LAUNCHER_PATH"] = str(boot_exe)
-            env["NAPCAT_MAIN_PATH"] = str(nd / "napcat.mjs")
-        if qq_exe.exists() and hook_dll.exists():
-            cmd = [str(boot_exe), str(qq_exe), str(hook_dll)] + (
-                ["-q", self.bot_qq] if self.bot_qq else []
+    def _is_napcat_process_running(self) -> bool:
+        if os.name != "nt":
+            return False
+        try:
+            res = subprocess.run(
+                ["tasklist", "/FI", "IMAGENAME eq NapCatWinBootMain.exe", "/NH"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="ignore",
+                creationflags=subprocess.CREATE_NO_WINDOW,
+                timeout=3.0,
             )
-        else:
-            cmd = [str(boot_exe)] + ([self.bot_qq] if self.bot_qq else [])
-        _hidden_popen(cmd, str(self.napcat_shell_dir), env=env)
-        logger.info(f"[napcat_qr] Silently launched NapCat from {boot_exe}")
+            return "NapCatWinBootMain.exe" in (res.stdout or "")
+        except Exception:
+            return False
+
+    async def _maybe_launch_napcat(self) -> bool:
+        if not self.auto_start_napcat or not self.napcat_shell_dir:
+            return False
+        async with self._launch_lock:
+            now = time.monotonic()
+            if self._last_launch_ts > 0.0 and (now - self._last_launch_ts) < self._launch_cooldown_s:
+                return False
+            boot_exe = self.napcat_shell_dir / "NapCatWinBootMain.exe"
+            if not boot_exe.exists():
+                return False
+            if await asyncio.to_thread(self._is_napcat_process_running):
+                self._last_launch_ts = now
+                return False
+            qq_exe = self.napcat_shell_dir / "QQ.exe"
+            hook_dll = self.napcat_shell_dir / "NapCatWinBootHook.dll"
+            env = dict(os.environ)
+            napcat_dirs = list((self.napcat_shell_dir / "versions").glob("*/resources/app/napcat"))
+            if napcat_dirs:
+                nd = napcat_dirs[0]
+                env["NAPCAT_PATCH_PACKAGE"] = str(nd / "qqnt.json")
+                env["NAPCAT_LOAD_PATH"] = str(nd / "loadNapCat.js")
+                env["NAPCAT_INJECT_PATH"] = str(hook_dll)
+                env["NAPCAT_LAUNCHER_PATH"] = str(boot_exe)
+                env["NAPCAT_MAIN_PATH"] = str(nd / "napcat.mjs")
+            if qq_exe.exists() and hook_dll.exists():
+                cmd = [str(boot_exe), str(qq_exe), str(hook_dll)] + (
+                    ["-q", self.bot_qq] if self.bot_qq else []
+                )
+            else:
+                cmd = [str(boot_exe)] + ([self.bot_qq] if self.bot_qq else [])
+            _hidden_popen(cmd, str(self.napcat_shell_dir), env=env)
+            self._last_launch_ts = now
+            logger.info(f"[napcat_qr] Silently launched NapCat from {boot_exe}")
+            return True
 
     async def _sync_ob11_config_if_needed(self, sess: aiohttp.ClientSession) -> None:
         if not self.auto_sync_ob11 or self._ob11_synced:
@@ -420,6 +449,7 @@ class NapCatQRAdapter(AiocqhttpAdapter):
         self._napcat_online = online
         if not online:
             self._qq_logged_in = False
+            self._ws_connected = False
             self._qr_url = None
             self._qr_status = "NapCat 离线，等待启动..."
             await self._maybe_launch_napcat()
@@ -451,6 +481,7 @@ class NapCatQRAdapter(AiocqhttpAdapter):
         # Not logged in yet
         self._qq_logged_in = False
         self._ob11_synced = False
+        self._ws_connected = False
         if login_err:
             self._qr_error = login_err
 
@@ -506,6 +537,15 @@ class NapCatQRAdapter(AiocqhttpAdapter):
                 except asyncio.TimeoutError:
                     pass
 
+    def _live_ws_connected(self) -> bool:
+        api_clients = getattr(self.bot, "_wsr_api_clients", None)
+        event_clients = getattr(self.bot, "_wsr_event_clients", None)
+        if isinstance(api_clients, dict) or isinstance(event_clients, (set, list, tuple)):
+            live = bool(api_clients) or bool(event_clients)
+            self._ws_connected = live
+            return live
+        return self._ws_connected
+
     def get_stats(self) -> dict[str, Any]:
         stat = super().get_stats()
         stat["napcat_qr"] = {
@@ -517,7 +557,7 @@ class NapCatQRAdapter(AiocqhttpAdapter):
             "qq_logged_in": self._qq_logged_in,
             "uin": self._logged_in_uin,
             "ob11_synced": self._ob11_synced,
-            "ws_connected": self._ws_connected,
+            "ws_connected": self._live_ws_connected(),
         }
         return stat
 
@@ -530,6 +570,7 @@ class NapCatQRAdapter(AiocqhttpAdapter):
             try:
                 await ws_coro
             finally:
+                self._ws_connected = False
                 self._supervisor_stop.set()
                 if self._supervisor_task and not self._supervisor_task.done():
                     self._supervisor_task.cancel()
@@ -538,6 +579,7 @@ class NapCatQRAdapter(AiocqhttpAdapter):
         return _combined()
 
     async def terminate(self) -> None:
+        self._ws_connected = False
         self._supervisor_stop.set()
         if self._supervisor_task and not self._supervisor_task.done():
             self._supervisor_task.cancel()
