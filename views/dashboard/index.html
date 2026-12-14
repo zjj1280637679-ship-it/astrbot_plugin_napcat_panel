@@ -148,7 +148,7 @@ async function loadFrame(useAutoLogin = true, manual = false) {
   try {
     const t = await ctrlApi("/session_ticket", "POST");
     if (t && t.ticket) {
-      frame.src = CTRL_BASE + "/_ncpanel/enter?ticket=" + encodeURIComponent(t.ticket);
+      frame.src = CTRL_BASE + "/_ncpanel/enter?ticket=" + encodeURIComponent(t.ticket) + "&embed=1";
       return;
     }
   } catch (e) {

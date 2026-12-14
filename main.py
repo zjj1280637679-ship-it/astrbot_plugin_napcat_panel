@@ -25,11 +25,13 @@ from . import napcat_qr_adapter as _napcat_qr_mod
 _napcat_qr_mod = importlib.reload(_napcat_qr_mod)
 _napcat_qr_mod.register_napcat_qr_adapter()
 
-def _build_sandbox_shim(preloaded_credential: str = "") -> str:
+def _build_sandbox_shim(preloaded_credential: str = "", session_token: str = "") -> str:
     cred_js = json.dumps(json.dumps(preloaded_credential)) if preloaded_credential else "null"
+    sid_js = json.dumps(session_token) if session_token else "null"
     return f"""<script>
 (function () {{
   var preloadTok = {cred_js};
+  var proxySid = {sid_js};
   function makeMemStorage() {{
     var store = Object.create(null);
     if (preloadTok) store["token"] = preloadTok;
@@ -68,6 +70,70 @@ def _build_sandbox_shim(preloaded_credential: str = "") -> str:
     history.pushState = function (s, t, u) {{ try {{ return origPush(s, t, u); }} catch (_) {{}} }};
     history.replaceState = function (s, t, u) {{ try {{ return origReplace(s, t, u); }} catch (_) {{}} }};
   }} catch (_) {{}}
+  if (proxySid) {{
+    var prefix = "/_s/" + proxySid;
+    function rewritePathUrl(rawUrl) {{
+      try {{
+        var s = String(rawUrl || "");
+        if (!s) return s;
+        if (s.indexOf(prefix + "/") === 0) return s;
+        if (s.charAt(0) === "/" && s.charAt(1) !== "/") return prefix + s;
+        var u = new URL(s, window.location.href);
+        if ((u.hostname === "127.0.0.1" || u.hostname === "localhost" || u.hostname === "::1") &&
+            String(u.port) === String(window.location.port)) {{
+          if (u.pathname.indexOf(prefix + "/") !== 0) {{
+            u.pathname = prefix + (u.pathname.charAt(0) === "/" ? u.pathname : "/" + u.pathname);
+          }}
+          return u.toString();
+        }}
+      }} catch (_) {{}}
+      return rawUrl;
+    }}
+    try {{
+      var origFetch = window.fetch.bind(window);
+      window.fetch = function (input, init) {{
+        init = init ? Object.assign({{}}, init) : {{}};
+        var hdrs = new Headers(init.headers || (input instanceof Request ? input.headers : undefined) || {{}});
+        if (!hdrs.has("X-NapCat-Session")) hdrs.set("X-NapCat-Session", proxySid);
+        init.headers = hdrs;
+        if (typeof input === "string") {{
+          return origFetch(rewritePathUrl(input), init);
+        }}
+        return origFetch(input, init);
+      }};
+    }} catch (_) {{}}
+    try {{
+      var origOpen = XMLHttpRequest.prototype.open;
+      var origSend = XMLHttpRequest.prototype.send;
+      XMLHttpRequest.prototype.open = function (m, u) {{
+        this.__ncUrl = rewritePathUrl(u);
+        var args = Array.prototype.slice.call(arguments);
+        args[1] = this.__ncUrl;
+        return origOpen.apply(this, args);
+      }};
+      XMLHttpRequest.prototype.send = function () {{
+        try {{ this.setRequestHeader("X-NapCat-Session", proxySid); }} catch (_) {{}}
+        return origSend.apply(this, arguments);
+      }};
+    }} catch (_) {{}}
+    try {{
+      if (typeof window.EventSource === "function") {{
+        var OrigES = window.EventSource;
+        window.EventSource = function (url, cfg) {{ return new OrigES(rewritePathUrl(url), cfg); }};
+        window.EventSource.prototype = OrigES.prototype;
+      }}
+    }} catch (_) {{}}
+    try {{
+      if (typeof window.WebSocket === "function") {{
+        var OrigWS = window.WebSocket;
+        window.WebSocket = function (url, protos) {{
+          var next = rewritePathUrl(url);
+          return protos !== undefined ? new OrigWS(next, protos) : new OrigWS(next);
+        }};
+        window.WebSocket.prototype = OrigWS.prototype;
+      }}
+    }} catch (_) {{}}
+  }}
 }})();
 </script>"""
 
@@ -97,7 +163,7 @@ def _hidden_popen(cmd: list[str], cwd: str, env: dict[str, str] | None = None) -
     "astrbot_plugin_napcat_panel",
     "zjj1280637679-ship-it",
     "在 AstrBot 创建机器人里直接扫码登录 NapCat QQ（自动配通 OneBot v11 反向 WS），并在侧栏内嵌完整 NapCat 控制台",
-    "2.0.0",
+    "2.0.1",
 )
 class NapCatPanelPlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig | None = None) -> None:
@@ -242,7 +308,27 @@ class NapCatPanelPlugin(Star):
         host = (p.hostname or "").lower()
         return host in ("127.0.0.1", "localhost", "::1", "tauri.localhost")
 
+    def _extract_path_session(self, path: str) -> tuple[str, str]:
+        """Extract (sid, real_path) from '/_s/<sid>/<rest>' if present, else ('', path)."""
+        if not path.startswith("/_s/"):
+            return "", path
+        rest = path[4:]
+        if "/" in rest:
+            sid, tail = rest.split("/", 1)
+            return sid.strip(), "/" + tail
+        return rest.strip(), "/"
+
     def _has_valid_proxy_session(self, request: web.Request) -> bool:
+        path_sid, _ = self._extract_path_session(request.path)
+        if path_sid and hmac.compare_digest(path_sid, self._proxy_session_id):
+            return True
+        hdr_sid = (request.headers.get("X-NapCat-Session") or "").strip()
+        if hdr_sid and hmac.compare_digest(hdr_sid, self._proxy_session_id):
+            return True
+        # Cookie auth is only accepted for non-opaque origins
+        req_origin = (request.headers.get("Origin") or "").strip().lower()
+        if req_origin == "null":
+            return False
         sid = (request.cookies.get("_ncpanel_sid") or "").strip()
         return bool(sid and hmac.compare_digest(sid, self._proxy_session_id))
 
@@ -253,16 +339,33 @@ class NapCatPanelPlugin(Star):
             if not self._is_allowed_host(request.headers.get("Host", "")):
                 return web.json_response({"ok": False, "error": "Forbidden host"}, status=403)
 
-            # 2. Strict loopback Origin whitelist (no arbitrary Origin reflection, no PNA header)
+            # 2. Strict loopback Origin whitelist + conditional Origin: null for AstrBot sandboxed sidebar
+            # (AstrBot PluginViewFrame uses sandbox="allow-scripts allow-forms allow-downloads" without allow-same-origin)
             req_origin = (request.headers.get("Origin") or "").strip()
-            if req_origin and not self._is_allowed_origin(req_origin):
+            is_null_origin = req_origin.lower() == "null"
+            if req_origin and not is_null_origin and not self._is_allowed_origin(req_origin):
                 return web.json_response({"ok": False, "error": "Forbidden origin"}, status=403)
 
             cors_headers: dict[str, str] = {"Vary": "Origin"}
-            if req_origin:
+            if is_null_origin:
+                if request.method == "OPTIONS":
+                    acrh = (request.headers.get("Access-Control-Request-Headers") or "").lower()
+                    if "x-napcat-ctrl-token" not in acrh and "x-napcat-session" not in acrh:
+                        return web.json_response({"ok": False, "error": "Forbidden origin"}, status=403)
+                    cors_headers.update(
+                        {
+                            "Access-Control-Allow-Origin": "null",
+                            "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, PATCH, OPTIONS",
+                            "Access-Control-Allow-Headers": "Content-Type, Authorization, X-NapCat-Ctrl-Token, X-NapCat-Session",
+                        }
+                    )
+                    return web.Response(status=204, headers=cors_headers)
+                # For actual Origin: null requests, NEVER reflect ACAC: true; auth is strictly enforced below
+                cors_headers["Access-Control-Allow-Origin"] = "null"
+            elif req_origin:
                 req_hdrs = (
                     request.headers.get("Access-Control-Request-Headers")
-                    or "Authorization, X-NapCat-Ctrl-Token, Content-Type, Accept"
+                    or "Authorization, X-NapCat-Ctrl-Token, X-NapCat-Session, Content-Type, Accept"
                 )
                 cors_headers.update(
                     {
@@ -272,8 +375,9 @@ class NapCatPanelPlugin(Star):
                         "Access-Control-Allow-Headers": req_hdrs,
                     }
                 )
-
-            if request.method == "OPTIONS":
+                if request.method == "OPTIONS":
+                    return web.Response(status=204, headers=cors_headers)
+            elif request.method == "OPTIONS":
                 return web.Response(status=204, headers=cors_headers)
 
             # 3. Route-specific authentication
@@ -289,7 +393,7 @@ class NapCatPanelPlugin(Star):
                 if not hmac.compare_digest(tok, self._ctrl_token):
                     return web.json_response({"ok": False, "error": "Unauthorized"}, status=401, headers=cors_headers)
             else:
-                # Proxy plane /{tail:.*} (HTTP / SSE / WebSocket): require authenticated HttpOnly session cookie
+                # Proxy plane /{tail:.*} (HTTP / SSE / WebSocket): require Cookie, X-NapCat-Session, or /_s/<sid>/
                 if not self._has_valid_proxy_session(request):
                     return web.json_response(
                         {"ok": False, "error": "Proxy session required"},
@@ -360,13 +464,19 @@ class NapCatPanelPlugin(Star):
         return web.json_response({"ok": True, "ticket": ticket, "expires_in": 30})
 
     async def _handle_enter(self, request: web.Request) -> web.Response:
-        """Redeem a single-use ticket, set HttpOnly SameSite=Lax proxy cookie, and redirect to /webui/."""
+        """Redeem a single-use ticket, set HttpOnly SameSite=Lax proxy cookie, and redirect to WebUI.
+        When embed=1 (AstrBot sandboxed iframe without cookie jar), redirect to /_s/<sid>/webui/."""
         ticket = (request.query.get("ticket") or "").strip()
         now = time.monotonic()
         exp = self._tickets.pop(ticket, None)
         if exp is None or exp <= now:
             return web.json_response({"ok": False, "error": "Invalid or expired ticket"}, status=401)
-        resp = web.HTTPFound(location="/webui/")
+        is_embed = str(request.query.get("embed") or "").strip() in ("1", "true", "yes")
+        target_loc = f"/_s/{self._proxy_session_id}/webui/" if is_embed else "/webui/"
+        resp = web.HTTPFound(
+            location=target_loc,
+            headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"},
+        )
         resp.set_cookie(
             "_ncpanel_sid",
             self._proxy_session_id,
@@ -404,8 +514,10 @@ class NapCatPanelPlugin(Star):
         if self._http_client is None or self._http_client.closed:
             self._http_client = aiohttp.ClientSession(auto_decompress=True)
 
-        rel = request.rel_url
-        target_http = f"{self.webui_url}{rel}"
+        path_sid, real_path = self._extract_path_session(request.path)
+        query_str = request.query_string
+        rel_str = f"{real_path}?{query_str}" if query_str else real_path
+        target_http = f"{self.webui_url}{rel_str}"
 
         if request.headers.get("Upgrade", "").lower() == "websocket":
             ws_server = web.WebSocketResponse()
@@ -451,6 +563,8 @@ class NapCatPanelPlugin(Star):
                 "connection",
                 "if-none-match",
                 "if-modified-since",
+                "x-napcat-session",
+                "x-napcat-ctrl-token",
             )
         }
         body = await request.read() if request.can_read_body else None
@@ -470,7 +584,9 @@ class NapCatPanelPlugin(Star):
                         "Cache-Control": "no-cache",
                         "Vary": "Origin",
                     }
-                    if req_origin and self._is_allowed_origin(req_origin):
+                    if req_origin.lower() == "null":
+                        sse_hdrs["Access-Control-Allow-Origin"] = "null"
+                    elif req_origin and self._is_allowed_origin(req_origin):
                         sse_hdrs["Access-Control-Allow-Origin"] = req_origin
                         sse_hdrs["Access-Control-Allow-Credentials"] = "true"
                     resp = web.StreamResponse(status=upstream.status, headers=sse_hdrs)
@@ -501,14 +617,24 @@ class NapCatPanelPlugin(Star):
                 }
                 if "text/html" in ctype:
                     cred = await self._fetch_napcat_credential()
-                    shim = _build_sandbox_shim(cred)
+                    embed_sid = self._proxy_session_id if path_sid else ""
+                    shim = _build_sandbox_shim(cred, session_token=embed_sid)
                     html = raw.decode("utf-8", errors="replace")
+                    if embed_sid:
+                        pfx = f"/_s/{embed_sid}"
+                        html = (
+                            html.replace('src="/webui/', f'src="{pfx}/webui/')
+                            .replace("src='/webui/", f"src='{pfx}/webui/")
+                            .replace('href="/webui/', f'href="{pfx}/webui/')
+                            .replace("href='/webui/", f"href='{pfx}/webui/")
+                        )
                     if "<head>" in html:
                         html = html.replace("<head>", "<head>" + shim, 1)
                     else:
                         html = shim + html
                     html_hdrs = {k: v for k, v in resp_headers.items() if k.lower() not in ("content-type", "cache-control")}
                     html_hdrs["Cache-Control"] = "no-store, no-cache, must-revalidate"
+                    html_hdrs["Referrer-Policy"] = "no-referrer"
                     return web.Response(status=upstream.status, text=html, content_type="text/html", headers=html_hdrs)
 
                 return web.Response(status=upstream.status, body=raw, headers=resp_headers)

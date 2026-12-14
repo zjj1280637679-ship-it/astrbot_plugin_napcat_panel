@@ -25,7 +25,14 @@ class TestNapCatPanelWave0Security(AioHTTPTestCase):
         upstream_app = web.Application()
         upstream_app.router.add_get(
             "/webui/",
-            lambda _r: web.Response(text="<html><head></head><body>NapCatMock</body></html>", content_type="text/html"),
+            lambda _r: web.Response(
+                text='<html><head><script src="/webui/app.js"></script></head><body>NapCatMock</body></html>',
+                content_type="text/html",
+            ),
+        )
+        upstream_app.router.add_get(
+            "/webui/app.js",
+            lambda _r: web.Response(text="console.log('ok');", content_type="application/javascript"),
         )
         upstream_app.router.add_get(
             "/api/events",
@@ -213,6 +220,121 @@ class TestNapCatPanelWave0Security(AioHTTPTestCase):
             adapter._ws_connected = True
             await adapter.terminate()
             self.assertFalse(adapter._ws_connected)
+
+    async def test_06_sandboxed_origin_null_and_cookieless_embed_flow(self) -> None:
+        # 1) Origin: null OPTIONS without auth header -> 403
+        r_opt_bad = await self.client.options(
+            "/_ncpanel/status",
+            headers={"Host": self._valid_host(), "Origin": "null"},
+        )
+        self.assertEqual(r_opt_bad.status, 403)
+        self.assertNotIn("Access-Control-Allow-Origin", r_opt_bad.headers)
+
+        # 2) Origin: null OPTIONS with X-NapCat-Ctrl-Token preflight -> 204, ACAO: null, NO ACAC, NO PNA
+        r_opt_ok = await self.client.options(
+            "/_ncpanel/status",
+            headers={
+                "Host": self._valid_host(),
+                "Origin": "null",
+                "Access-Control-Request-Method": "GET",
+                "Access-Control-Request-Headers": "x-napcat-ctrl-token",
+            },
+        )
+        self.assertEqual(r_opt_ok.status, 204)
+        self.assertEqual(r_opt_ok.headers.get("Access-Control-Allow-Origin"), "null")
+        self.assertEqual(r_opt_ok.headers.get("Vary"), "Origin")
+        self.assertNotIn("Access-Control-Allow-Credentials", r_opt_ok.headers)
+        self.assertNotIn("Access-Control-Allow-Private-Network", r_opt_ok.headers)
+
+        # 3) Origin: null GET without token -> 401
+        r_no_tok = await self.client.get(
+            "/_ncpanel/status",
+            headers={"Host": self._valid_host(), "Origin": "null"},
+        )
+        self.assertEqual(r_no_tok.status, 401)
+
+        # 4) Origin: null GET with valid ctrl token -> 200
+        r_st = await self.client.get(
+            "/_ncpanel/status",
+            headers={
+                "Host": self._valid_host(),
+                "Origin": "null",
+                "X-NapCat-Ctrl-Token": self.plugin._ctrl_token,
+            },
+        )
+        self.assertEqual(r_st.status, 200)
+        self.assertEqual(r_st.headers.get("Access-Control-Allow-Origin"), "null")
+        self.assertNotIn("Access-Control-Allow-Credentials", r_st.headers)
+
+        # 5) Mint ticket under Origin: null -> enter?embed=1 -> 302 to /_s/<sid>/webui/
+        r_tkt = await self.client.post(
+            "/_ncpanel/session_ticket",
+            headers={
+                "Host": self._valid_host(),
+                "Origin": "null",
+                "X-NapCat-Ctrl-Token": self.plugin._ctrl_token,
+            },
+        )
+        self.assertEqual(r_tkt.status, 200)
+        ticket = (await r_tkt.json())["ticket"]
+
+        r_enter = await self.client.get(
+            f"/_ncpanel/enter?ticket={ticket}&embed=1",
+            headers={"Host": self._valid_host()},
+            allow_redirects=False,
+        )
+        self.assertEqual(r_enter.status, 302)
+        loc = r_enter.headers.get("Location", "")
+        self.assertTrue(loc.startswith("/_s/") and loc.endswith("/webui/"), loc)
+        self.assertEqual(r_enter.headers.get("Cache-Control"), "no-store")
+        self.assertEqual(r_enter.headers.get("Referrer-Policy"), "no-referrer")
+
+        # 6) Clear cookie jar to simulate opaque sandbox iframe (NO cookies!)
+        self.client.session.cookie_jar.clear()
+        sid = loc.split("/")[2]
+
+        # Bad sid -> 401 and zero JWT leak
+        self.plugin._fetch_napcat_credential.reset_mock()
+        r_bad_sid = await self.client.get(
+            "/_s/invalid_sid_000/webui/",
+            headers={"Host": self._valid_host()},
+        )
+        self.assertEqual(r_bad_sid.status, 401)
+        self.plugin._fetch_napcat_credential.assert_not_awaited()
+
+        # Valid /_s/<sid>/webui/ without cookies -> 200 with JWT shim, X-NapCat-Session & rewritten asset URL
+        r_html = await self.client.get(loc, headers={"Host": self._valid_host()})
+        self.assertEqual(r_html.status, 200)
+        body = await r_html.text()
+        self.assertIn("mock_jwt_cred_xyz", body)
+        self.assertIn("X-NapCat-Session", body)
+        self.assertIn(f'src="/_s/{sid}/webui/app.js"', body)
+
+        # Sub-resource via /_s/<sid>/webui/app.js without cookies -> 200
+        r_js = await self.client.get(
+            f"/_s/{sid}/webui/app.js",
+            headers={"Host": self._valid_host(), "Origin": "null"},
+        )
+        self.assertEqual(r_js.status, 200)
+
+        # SSE via /_s/<sid>/api/events with Origin: null and NO cookies -> 200
+        r_sse1 = await self.client.get(
+            f"/_s/{sid}/api/events",
+            headers={"Host": self._valid_host(), "Origin": "null"},
+        )
+        self.assertEqual(r_sse1.status, 200)
+        self.assertNotIn("Access-Control-Allow-Private-Network", r_sse1.headers)
+
+        # SSE via /api/events with X-NapCat-Session header + Origin: null and NO cookies -> 200
+        r_sse2 = await self.client.get(
+            "/api/events",
+            headers={
+                "Host": self._valid_host(),
+                "Origin": "null",
+                "X-NapCat-Session": sid,
+            },
+        )
+        self.assertEqual(r_sse2.status, 200)
 
 
 if __name__ == "__main__":
