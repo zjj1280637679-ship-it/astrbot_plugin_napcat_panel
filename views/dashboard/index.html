@@ -1,0 +1,218 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>NapCat猫窝</title>
+<style>
+  :root {
+    --bg: #111622;
+    --card: #181f2e;
+    --card-2: #222b3e;
+    --ink: #e8eef9;
+    --muted: #93a4be;
+    --accent: #3b82f6;
+    --accent-2: #2563eb;
+    --border: #2a354b;
+    --ok: #34d399;
+    --warn: #f59e0b;
+    --danger: #f87171;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden;
+    font-family: "Microsoft YaHei", "PingFang SC", system-ui, sans-serif;
+    background: var(--bg); color: var(--ink);
+  }
+  .bar {
+    height: 42px; padding: 0 12px;
+    background: var(--card); border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    overflow-x: auto;
+  }
+  .left, .right { display: flex; align-items: center; gap: 6px; flex-wrap: nowrap; }
+  .title { font-weight: 700; font-size: 13.5px; white-space: nowrap; }
+  .pill {
+    font-size: 11.5px; padding: 2px 8px; border-radius: 999px;
+    background: var(--card-2); color: var(--muted); border: 1px solid var(--border);
+    white-space: nowrap;
+  }
+  .pill.live { background: rgba(16,185,129,.15); color: var(--ok); border-color: rgba(16,185,129,.35); }
+  .pill.off { background: rgba(248,113,113,.15); color: var(--danger); border-color: rgba(248,113,113,.35); }
+  button {
+    border: 1px solid var(--border); background: var(--card-2); color: var(--ink);
+    padding: 4px 9px; border-radius: 7px; cursor: pointer; font-size: 12px;
+    white-space: nowrap; transition: .15s;
+  }
+  button:hover { border-color: var(--accent); background: #29354d; }
+  button.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+  button.primary:hover { background: var(--accent-2); }
+  button.warn { color: var(--warn); border-color: rgba(245,158,11,.45); }
+  button:disabled { opacity: .55; cursor: not-allowed; }
+  .stage { position: relative; width: 100%; height: calc(100vh - 42px); background: #111; }
+  iframe { width: 100%; height: 100%; border: 0; display: block; background: #fff; }
+  .offline {
+    position: absolute; inset: 0; background: var(--bg);
+    display: flex; align-items: center; justify-content: center; padding: 24px;
+  }
+  .offline-card {
+    max-width: 440px; width: 100%; background: var(--card); border: 1px solid var(--border);
+    border-radius: 14px; padding: 24px; text-align: center;
+  }
+  .offline-card h3 { margin: 0 0 8px; font-size: 16px; }
+  .offline-card p { margin: 0 0 16px; font-size: 13px; color: var(--muted); }
+  .hidden { display: none !important; }
+  .toast {
+    position: fixed; right: 16px; bottom: 16px; background: var(--ink); color: #fff;
+    padding: 8px 13px; border-radius: 8px; font-size: 12.5px; z-index: 99; opacity: 0; transition: .2s;
+  }
+  .toast.show { opacity: 1; }
+</style>
+</head>
+<body>
+  <div class="bar">
+    <div class="left">
+      <span class="title">🐱 NapCat猫窝</span>
+      <span id="statusPill" class="pill">检测中...</span>
+      <span id="qqPill" class="pill hidden"></span>
+    </div>
+    <div class="right">
+      <button class="primary" onclick="loadFrame(true, true)">免密进入</button>
+      <button onclick="reloadFrame()">刷新</button>
+      <button onclick="copyToken()">复制 Token</button>
+      <button id="btnStart" class="primary hidden" onclick="startNapCat()">启动 NapCat</button>
+      <button id="btnRestart" class="warn" onclick="restartNapCat()">重启 NapCat</button>
+      <button onclick="openExternal()">新窗口打开</button>
+    </div>
+  </div>
+
+  <div class="stage">
+    <iframe id="ncFrame" allow="clipboard-read; clipboard-write"></iframe>
+    <div id="offlineBox" class="offline hidden">
+      <div class="offline-card">
+        <h3>NapCat WebUI 当前未运行 (:6099)</h3>
+        <p>点击下方按钮即可在后台静默拉起 NapCat（无黑框弹窗），就绪后自动载入控制台。</p>
+        <button class="primary" onclick="startNapCat()">立即静默启动 NapCat</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast"></div>
+
+<script src="./local_auth.js"></script>
+<script>
+const CTRL_BASE = (window.__NAPCAT_CTRL_BASE__ || "http://127.0.0.1:8131").replace(/\/+$/, "");
+const CTRL_TOK = window.__NAPCAT_CTRL_TOKEN__ || "";
+let STATE = {
+  online: false,
+  webui_url: (window.__NAPCAT_WEBUI_URL__ || "http://127.0.0.1:6099") + "/webui/",
+  auto_login_url: (window.__NAPCAT_WEBUI_URL__ || "http://127.0.0.1:6099") + "/webui/",
+  webui_token: "",
+  bot_qq: "",
+};
+let LOADED_ONCE = false;
+
+function toast(msg) {
+  const el = document.getElementById("toast");
+  el.textContent = msg; el.classList.add("show");
+  setTimeout(() => el.classList.remove("show"), 2300);
+}
+async function ctrlApi(path, method = "GET") {
+  const res = await fetch(CTRL_BASE + "/_ncpanel" + path, {
+    method,
+    mode: "cors",
+    cache: "no-store",
+    headers: { "X-NapCat-Ctrl-Token": CTRL_TOK },
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.detail || data.error || ("HTTP " + res.status));
+  return data;
+}
+function loadFrame(useAutoLogin = true, manual = false) {
+  const frame = document.getElementById("ncFrame");
+  const target = (useAutoLogin && STATE.auto_login_url) ? STATE.auto_login_url : STATE.webui_url;
+  const bust = (target.includes("?") ? "&" : "?") + "_t=" + Date.now();
+  frame.src = target + bust;
+  LOADED_ONCE = true;
+  if (manual) toast("正在免密载入 NapCat 控制台...");
+}
+function reloadFrame() {
+  loadFrame(true);
+}
+async function openExternal() {
+  try {
+    await ctrlApi("/open_browser", "POST");
+    toast("已在系统默认浏览器中打开 NapCat");
+  } catch (e) {
+    try { window.open(STATE.direct_login_url || STATE.webui_url, "_blank"); } catch (_) {}
+  }
+}
+function copyToken() {
+  if (!STATE.webui_token) return toast("未读取到 WebUI Token");
+  try {
+    navigator.clipboard.writeText(STATE.webui_token).then(() => toast("已复制 NapCat WebUI Token")).catch(() => toast("浏览器拒绝剪贴板写入"));
+  } catch (_) { toast("剪贴板不可用"); }
+}
+function renderState() {
+  const sp = document.getElementById("statusPill");
+  const qp = document.getElementById("qqPill");
+  const off = document.getElementById("offlineBox");
+  const btnStart = document.getElementById("btnStart");
+  if (STATE.bot_qq) {
+    qp.textContent = "QQ " + STATE.bot_qq;
+    qp.classList.remove("hidden");
+  }
+  if (STATE.online) {
+    sp.textContent = "在线 :6099";
+    sp.className = "pill live";
+    off.classList.add("hidden");
+    btnStart.classList.add("hidden");
+    if (!LOADED_ONCE) loadFrame(true);
+  } else {
+    sp.textContent = "未运行 :6099";
+    sp.className = "pill off";
+    off.classList.remove("hidden");
+    btnStart.classList.remove("hidden");
+  }
+}
+async function pollStatus() {
+  try {
+    STATE = await ctrlApi("/status");
+    renderState();
+  } catch (e) {
+    const sp = document.getElementById("statusPill");
+    sp.textContent = "直连代理 :8131";
+    sp.className = "pill";
+    if (!LOADED_ONCE) loadFrame(false);
+  }
+}
+async function startNapCat() {
+  toast("正在静默启动 NapCat...");
+  try {
+    const r = await ctrlApi("/start", "POST");
+    await pollStatus();
+    if (r.online) { loadFrame(true); toast("NapCat 已上线"); }
+    else toast(r.note || "已触发启动，请稍候刷新");
+  } catch (e) { toast("启动失败: " + e.message); }
+}
+async function restartNapCat() {
+  if (!confirm("确认重启本机 NapCat？（QQ 连接会短暂重连约 5 秒）")) return;
+  const btn = document.getElementById("btnRestart");
+  btn.disabled = true;
+  toast("正在重启 NapCat...");
+  try {
+    const r = await ctrlApi("/restart", "POST");
+    await pollStatus();
+    if (r.online) { loadFrame(true); toast("NapCat 重启完成"); }
+    else toast("已发出重启指令，稍候自动恢复");
+  } catch (e) {
+    toast("重启失败: " + e.message);
+  } finally {
+    btn.disabled = false;
+  }
+}
+pollStatus();
+setInterval(pollStatus, 10000);
+</script>
+</body>
+</html>

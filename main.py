@@ -1,0 +1,453 @@
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import hmac
+import json
+import os
+import secrets
+import subprocess
+import webbrowser
+from pathlib import Path
+from typing import Any
+from urllib.parse import quote
+
+import aiohttp
+from aiohttp import web
+
+from astrbot.api import AstrBotConfig, logger
+from astrbot.api.star import Context, Star, register
+
+def _build_sandbox_shim(preloaded_credential: str = "") -> str:
+    cred_js = json.dumps(json.dumps(preloaded_credential)) if preloaded_credential else "null"
+    return f"""<script>
+(function () {{
+  var preloadTok = {cred_js};
+  function makeMemStorage() {{
+    var store = Object.create(null);
+    if (preloadTok) store["token"] = preloadTok;
+    return {{
+      getItem: function (k) {{ k = String(k); return Object.prototype.hasOwnProperty.call(store, k) ? store[k] : null; }},
+      setItem: function (k, v) {{ store[String(k)] = String(v); }},
+      removeItem: function (k) {{ delete store[String(k)]; }},
+      clear: function () {{ store = Object.create(null); }},
+      key: function (i) {{ var ks = Object.keys(store); return i >= 0 && i < ks.length ? ks[i] : null; }},
+      get length() {{ return Object.keys(store).length; }}
+    }};
+  }}
+  function installStorage(prop, mem) {{
+    try {{ Object.defineProperty(window, prop, {{ value: mem, configurable: true }}); return; }} catch (_) {{}}
+    try {{ Object.defineProperty(Window.prototype, prop, {{ get: function () {{ return mem; }}, configurable: true }}); }} catch (_) {{}}
+  }}
+  try {{
+    var t = "__nc_test__";
+    window.localStorage.setItem(t, "1");
+    window.localStorage.removeItem(t);
+    if (preloadTok) {{
+      window.localStorage.setItem("token", preloadTok);
+    }}
+  }} catch (_) {{
+    installStorage("localStorage", makeMemStorage());
+    installStorage("sessionStorage", makeMemStorage());
+  }}
+  try {{
+    void document.cookie;
+  }} catch (_) {{
+    try {{ Object.defineProperty(document, "cookie", {{ get: function () {{ return ""; }}, set: function () {{}}, configurable: true }}); }} catch (__) {{}}
+  }}
+  try {{
+    var origPush = history.pushState.bind(history);
+    var origReplace = history.replaceState.bind(history);
+    history.pushState = function (s, t, u) {{ try {{ return origPush(s, t, u); }} catch (_) {{}} }};
+    history.replaceState = function (s, t, u) {{ try {{ return origReplace(s, t, u); }} catch (_) {{}} }};
+  }} catch (_) {{}}
+}})();
+</script>"""
+
+
+def _hidden_popen(cmd: list[str], cwd: str, env: dict[str, str] | None = None) -> subprocess.Popen[Any]:
+    si = None
+    creationflags = 0
+    if os.name == "nt":
+        creationflags = subprocess.CREATE_NO_WINDOW
+        si = subprocess.STARTUPINFO()
+        si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        si.wShowWindow = 0
+    return subprocess.Popen(
+        cmd,
+        cwd=cwd,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        creationflags=creationflags,
+        startupinfo=si,
+        close_fds=True,
+    )
+
+
+@register(
+    "astrbot_plugin_napcat_panel",
+    "zjj1280637679-ship-it",
+    "在 AstrBot WebUI 内嵌官方 NapCat 控制台独立看板，并支持随 AstrBot 静默启动/一键重启 NapCat",
+    "1.0.0",
+)
+class NapCatPanelPlugin(Star):
+    def __init__(self, context: Context, config: AstrBotConfig | None = None) -> None:
+        super().__init__(context)
+        self.config = config or {}
+        self.webui_url = str(self.config.get("webui_url") or "http://127.0.0.1:6099").rstrip("/")
+        shell_dir_raw = str(self.config.get("napcat_shell_dir") or "").strip()
+        self.napcat_shell_dir = Path(shell_dir_raw) if shell_dir_raw else None
+        self.bot_qq = str(self.config.get("bot_qq") or "").strip()
+        webui_cfg_raw = str(self.config.get("webui_config_path") or "").strip()
+        self.webui_config_path = Path(webui_cfg_raw) if webui_cfg_raw else None
+        self.auto_start_napcat = bool(self.config.get("auto_start_napcat", False))
+        self.control_port = int(self.config.get("control_port") or 8131)
+
+        self._ctrl_token = "nc_loc_" + secrets.token_urlsafe(24)
+        self._runner: web.AppRunner | None = None
+        self._site: web.TCPSite | None = None
+        self._http_client: aiohttp.ClientSession | None = None
+        self._sync_local_auth_js()
+        logger.info(
+            f"[napcat_panel] Initialized (WebUI={self.webui_url}, control=127.0.0.1:{self.control_port}, auto_start={self.auto_start_napcat})"
+        )
+
+    def _resolve_webui_config_path(self) -> Path | None:
+        if self.webui_config_path and self.webui_config_path.exists():
+            return self.webui_config_path
+        if self.napcat_shell_dir and self.napcat_shell_dir.exists():
+            cands = sorted((self.napcat_shell_dir / "versions").glob("*/resources/app/napcat/config/webui.json"))
+            if cands:
+                return cands[-1]
+        return self.webui_config_path
+
+    def _read_napcat_token(self) -> str:
+        try:
+            cfg_path = self._resolve_webui_config_path()
+            if cfg_path and cfg_path.exists():
+                cfg = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+                return str(cfg.get("token") or "").strip()
+        except Exception as exc:
+            logger.warning(f"[napcat_panel] Could not read webui.json: {exc}")
+        return ""
+
+    def _sync_local_auth_js(self) -> None:
+        try:
+            js_path = Path(__file__).resolve().parent / "views" / "dashboard" / "local_auth.js"
+            js_path.parent.mkdir(parents=True, exist_ok=True)
+            content = (
+                "// Auto-generated loopback-only control token for AstrBot NapCat Panel\n"
+                f"window.__NAPCAT_CTRL_BASE__ = {json.dumps(f'http://127.0.0.1:{self.control_port}')};\n"
+                f"window.__NAPCAT_CTRL_TOKEN__ = {json.dumps(self._ctrl_token)};\n"
+                f"window.__NAPCAT_WEBUI_URL__ = {json.dumps(self.webui_url)};\n"
+            )
+            js_path.write_text(content, encoding="utf-8")
+        except Exception as exc:
+            logger.warning(f"[napcat_panel] Failed writing local_auth.js: {exc}")
+
+    async def _is_napcat_online(self) -> bool:
+        try:
+            timeout = aiohttp.ClientTimeout(total=2.0)
+            async with aiohttp.ClientSession(timeout=timeout) as sess:
+                async with sess.get(f"{self.webui_url}/webui/") as r:
+                    return r.status == 200
+        except Exception:
+            return False
+
+    async def _start_napcat(self) -> dict[str, Any]:
+        if await self._is_napcat_online():
+            return {"ok": True, "already_running": True, "online": True}
+        if not self.napcat_shell_dir:
+            return {"ok": False, "error": "尚未在插件配置中填写 NapCat Shell 根目录 (napcat_shell_dir)"}
+        boot_exe = self.napcat_shell_dir / "NapCatWinBootMain.exe"
+        if not boot_exe.exists():
+            return {"ok": False, "error": f"找不到 {boot_exe}"}
+        qq_exe = self.napcat_shell_dir / "QQ.exe"
+        hook_dll = self.napcat_shell_dir / "NapCatWinBootHook.dll"
+        env = dict(os.environ)
+        napcat_dirs = list((self.napcat_shell_dir / "versions").glob("*/resources/app/napcat"))
+        if napcat_dirs:
+            nd = napcat_dirs[0]
+            env["NAPCAT_PATCH_PACKAGE"] = str(nd / "qqnt.json")
+            env["NAPCAT_LOAD_PATH"] = str(nd / "loadNapCat.js")
+            env["NAPCAT_INJECT_PATH"] = str(hook_dll)
+            env["NAPCAT_LAUNCHER_PATH"] = str(boot_exe)
+            env["NAPCAT_MAIN_PATH"] = str(nd / "napcat.mjs")
+        if qq_exe.exists() and hook_dll.exists():
+            cmd = [str(boot_exe), str(qq_exe), str(hook_dll)] + (["-q", self.bot_qq] if self.bot_qq else [])
+        else:
+            cmd = [str(boot_exe)] + ([self.bot_qq] if self.bot_qq else [])
+        _hidden_popen(cmd, str(self.napcat_shell_dir), env=env)
+        logger.info(f"[napcat_panel] Silently launched NapCat ({boot_exe})")
+        for _ in range(30):
+            await asyncio.sleep(0.5)
+            if await self._is_napcat_online():
+                return {"ok": True, "already_running": False, "online": True}
+        return {"ok": True, "already_running": False, "online": False, "note": "已发出启动指令，正在初始化"}
+
+    async def _restart_napcat(self) -> dict[str, Any]:
+        if not self.napcat_shell_dir:
+            return {"ok": False, "error": "尚未在插件配置中填写 NapCat Shell 根目录 (napcat_shell_dir)"}
+        if os.name == "nt":
+            shell_norm = str(self.napcat_shell_dir.resolve()).replace("'", "''")
+            ps = (
+                f"Get-CimInstance Win32_Process | Where-Object {{ "
+                f"$_.ExecutablePath -and $_.ExecutablePath.StartsWith('{shell_norm}', [System.StringComparison]::OrdinalIgnoreCase) "
+                f"}} | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }}"
+            )
+            try:
+                await asyncio.to_thread(
+                    subprocess.run,
+                    ["powershell.exe", "-NoProfile", "-Command", ps],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    creationflags=subprocess.CREATE_NO_WINDOW,
+                    timeout=10,
+                )
+            except Exception as exc:
+                logger.warning(f"[napcat_panel] Stop NapCat processes note: {exc}")
+            await asyncio.sleep(1.5)
+        return await self._start_napcat()
+
+    def _build_control_app(self) -> web.Application:
+        @web.middleware
+        async def _cors_and_auth(request: web.Request, handler: Any) -> web.StreamResponse:
+            req_origin = request.headers.get("Origin")
+            req_hdrs = request.headers.get("Access-Control-Request-Headers") or "Authorization, X-NapCat-Ctrl-Token, Content-Type, Accept"
+            cors_headers = {
+                "Access-Control-Allow-Origin": req_origin if req_origin else "*",
+                "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, PATCH, OPTIONS",
+                "Access-Control-Allow-Headers": req_hdrs,
+                "Access-Control-Allow-Private-Network": "true",
+                "Vary": "Origin",
+            }
+            if req_origin:
+                cors_headers["Access-Control-Allow-Credentials"] = "true"
+            if request.method == "OPTIONS":
+                return web.Response(status=204, headers=cors_headers)
+            if request.path.startswith("/_ncpanel/"):
+                tok = (
+                    request.headers.get("X-NapCat-Ctrl-Token")
+                    or request.query.get("token")
+                    or ""
+                ).strip()
+                if not hmac.compare_digest(tok, self._ctrl_token):
+                    return web.json_response({"ok": False, "error": "Unauthorized"}, status=401, headers=cors_headers)
+            resp = await handler(request)
+            if isinstance(resp, web.StreamResponse) and not isinstance(resp, web.WebSocketResponse) and not resp.prepared:
+                for k, v in cors_headers.items():
+                    resp.headers[k] = v
+            return resp
+
+        app = web.Application(client_max_size=64 * 1024 * 1024, middlewares=[_cors_and_auth])
+        app.router.add_get("/_ncpanel/status", self._handle_status)
+        app.router.add_post("/_ncpanel/start", self._handle_start)
+        app.router.add_post("/_ncpanel/restart", self._handle_restart)
+        app.router.add_post("/_ncpanel/open_browser", self._handle_open_browser)
+        app.router.add_route("*", "/{tail:.*}", self._handle_proxy)
+        return app
+
+    async def _fetch_napcat_credential(self) -> str:
+        """Exchange local webui.json token for a NapCat WebUI Credential JWT so iframe enters dashboard directly."""
+        nc_tok = self._read_napcat_token()
+        if not nc_tok:
+            return ""
+        if self._http_client is None or self._http_client.closed:
+            self._http_client = aiohttp.ClientSession(auto_decompress=True)
+        h = hashlib.sha256(f"{nc_tok}.napcat".encode("utf-8")).hexdigest()
+        try:
+            async with self._http_client.post(
+                f"{self.webui_url}/api/auth/login",
+                json={"hash": h},
+                timeout=aiohttp.ClientTimeout(total=4.0),
+            ) as resp:
+                if resp.status == 200:
+                    data = await resp.json()
+                    cred = str(((data or {}).get("data") or {}).get("Credential") or "").strip()
+                    if cred:
+                        return cred
+        except Exception as exc:
+            logger.warning(f"[napcat_panel] NapCat auth/login failed: {exc}")
+        return ""
+
+    async def _handle_status(self, _request: web.Request) -> web.Response:
+        online = await self._is_napcat_online()
+        nc_tok = self._read_napcat_token()
+        proxy_base = f"http://127.0.0.1:{self.control_port}"
+        # Proxy /webui/ injects the live Credential straight into memory localStorage — no web_login redirect needed!
+        proxy_login_url = f"{proxy_base}/webui/"
+        direct_login_url = (
+            f"{self.webui_url}/webui/web_login?token={quote(nc_tok)}"
+            if nc_tok
+            else f"{self.webui_url}/webui/"
+        )
+        return web.json_response(
+            {
+                "ok": True,
+                "online": online,
+                "webui_url": f"{proxy_base}/webui/",
+                "auto_login_url": proxy_login_url,
+                "direct_login_url": direct_login_url,
+                "has_token": bool(nc_tok),
+                "webui_token": nc_tok,
+                "bot_qq": self.bot_qq,
+            }
+        )
+
+    async def _handle_start(self, _request: web.Request) -> web.Response:
+        return web.json_response(await self._start_napcat())
+
+    async def _handle_restart(self, _request: web.Request) -> web.Response:
+        return web.json_response(await self._restart_napcat())
+
+    async def _handle_open_browser(self, _request: web.Request) -> web.Response:
+        nc_tok = self._read_napcat_token()
+        url = (
+            f"{self.webui_url}/webui/web_login?token={quote(nc_tok)}"
+            if nc_tok
+            else f"{self.webui_url}/webui/"
+        )
+        try:
+            webbrowser.open(url)
+            return web.json_response({"ok": True})
+        except Exception as exc:
+            return web.json_response({"ok": False, "error": str(exc)}, status=500)
+
+    async def _handle_proxy(self, request: web.Request) -> web.StreamResponse:
+        if self._http_client is None or self._http_client.closed:
+            self._http_client = aiohttp.ClientSession(auto_decompress=True)
+
+        rel = request.rel_url
+        target_http = f"{self.webui_url}{rel}"
+
+        if request.headers.get("Upgrade", "").lower() == "websocket":
+            ws_server = web.WebSocketResponse()
+            await ws_server.prepare(request)
+            ws_target = target_http.replace("http://", "ws://", 1).replace("https://", "wss://", 1)
+            fwd_hdrs = {
+                k: v for k, v in request.headers.items()
+                if k.lower() not in ("host", "upgrade", "connection", "sec-websocket-key", "sec-websocket-version", "sec-websocket-extensions")
+            }
+            try:
+                async with self._http_client.ws_connect(ws_target, headers=fwd_hdrs) as ws_client:
+                    async def _c2s() -> None:
+                        async for msg in ws_server:
+                            if msg.type == aiohttp.WSMsgType.TEXT:
+                                await ws_client.send_str(msg.data)
+                            elif msg.type == aiohttp.WSMsgType.BINARY:
+                                await ws_client.send_bytes(msg.data)
+                            elif msg.type == aiohttp.WSMsgType.CLOSE:
+                                await ws_client.close()
+
+                    async def _s2c() -> None:
+                        async for msg in ws_client:
+                            if msg.type == aiohttp.WSMsgType.TEXT:
+                                await ws_server.send_str(msg.data)
+                            elif msg.type == aiohttp.WSMsgType.BINARY:
+                                await ws_server.send_bytes(msg.data)
+                            elif msg.type == aiohttp.WSMsgType.CLOSE:
+                                await ws_server.close()
+
+                    await asyncio.gather(_c2s(), _s2c(), return_exceptions=True)
+            except Exception as exc:
+                logger.warning(f"[napcat_panel] WS proxy closed ({exc})")
+            return ws_server
+
+        fwd_headers = {
+            k: v
+            for k, v in request.headers.items()
+            if k.lower()
+            not in (
+                "host",
+                "accept-encoding",
+                "content-length",
+                "connection",
+                "if-none-match",
+                "if-modified-since",
+            )
+        }
+        body = await request.read() if request.can_read_body else None
+        try:
+            async with self._http_client.request(
+                request.method,
+                target_http,
+                headers=fwd_headers,
+                data=body,
+                allow_redirects=False,
+            ) as upstream:
+                ctype = (upstream.headers.get("Content-Type") or "").lower()
+                if "text/event-stream" in ctype:
+                    req_origin = request.headers.get("Origin")
+                    sse_hdrs = {
+                        "Content-Type": upstream.headers.get("Content-Type", "text/event-stream"),
+                        "Cache-Control": "no-cache",
+                        "Access-Control-Allow-Origin": req_origin if req_origin else "*",
+                        "Access-Control-Allow-Private-Network": "true",
+                    }
+                    if req_origin:
+                        sse_hdrs["Access-Control-Allow-Credentials"] = "true"
+                    resp = web.StreamResponse(status=upstream.status, headers=sse_hdrs)
+                    await resp.prepare(request)
+                    async for chunk in upstream.content.iter_any():
+                        await resp.write(chunk)
+                    return resp
+
+                raw = await upstream.read()
+                resp_headers = {
+                    k: v
+                    for k, v in upstream.headers.items()
+                    if k.lower()
+                    not in (
+                        "content-encoding",
+                        "transfer-encoding",
+                        "content-length",
+                        "x-frame-options",
+                        "content-security-policy",
+                        "access-control-allow-origin",
+                        "access-control-allow-credentials",
+                        "access-control-allow-headers",
+                        "access-control-allow-methods",
+                        "connection",
+                        "etag",
+                        "last-modified",
+                    )
+                }
+                if "text/html" in ctype:
+                    cred = await self._fetch_napcat_credential()
+                    shim = _build_sandbox_shim(cred)
+                    html = raw.decode("utf-8", errors="replace")
+                    if "<head>" in html:
+                        html = html.replace("<head>", "<head>" + shim, 1)
+                    else:
+                        html = shim + html
+                    html_hdrs = {k: v for k, v in resp_headers.items() if k.lower() not in ("content-type", "cache-control")}
+                    html_hdrs["Cache-Control"] = "no-store, no-cache, must-revalidate"
+                    return web.Response(status=upstream.status, text=html, content_type="text/html", headers=html_hdrs)
+
+                return web.Response(status=upstream.status, body=raw, headers=resp_headers)
+        except Exception as exc:
+            return web.json_response({"ok": False, "error": f"NapCat upstream error: {exc}"}, status=502)
+
+    async def initialize(self) -> None:
+        if self._http_client is None or self._http_client.closed:
+            self._http_client = aiohttp.ClientSession(auto_decompress=True)
+        if self._runner is None:
+            app = self._build_control_app()
+            self._runner = web.AppRunner(app, shutdown_timeout=1.0)
+            await self._runner.setup()
+            self._site = web.TCPSite(self._runner, "127.0.0.1", self.control_port)
+            await self._site.start()
+            logger.info(f"[napcat_panel] Sandbox-compatible NapCat proxy listening on http://127.0.0.1:{self.control_port}")
+        if self.auto_start_napcat:
+            asyncio.create_task(self._start_napcat())
+
+    async def terminate(self) -> None:
+        if self._runner is not None:
+            await self._runner.cleanup()
+            self._runner = None
+            self._site = None
+        if self._http_client is not None and not self._http_client.closed:
+            await self._http_client.close()
+            self._http_client = None

@@ -1,0 +1,19 @@
+name: astrbot_plugin_napcat_panel
+display_name: "NapCat猫窝"
+desc: 在 AstrBot WebUI 侧栏直接内嵌官方 NapCat WebUI 独立看板，支持自动携带本机 Token 免手输进入、实时在线探活、以及随 AstrBot 静默启动/一键重启 NapCat（零 LLM 工具占用）。
+version: "1.0.0"
+author: zjj1280637679-ship-it
+repo: https://github.com/zjj1280637679-ship-it/astrbot_plugin_napcat_panel
+astrbot_version: ">=4.0.0"
+support_platforms:
+  - aiocqhttp
+tags:
+  - napcat
+  - qq
+  - webui
+  - dashboard
+views:
+  - name: dashboard
+    target: plugin_page
+    title: "NapCat猫窝"
+    description: 内嵌 NapCat WebUI 与本机进程静默启停控制栏
