@@ -1,7 +1,8 @@
 "use strict";
 const $ = id => document.getElementById(id);
 const icon = name => '<svg aria-hidden="true"><use href="#' + name + '"/></svg>';
-const names = {official:"NapNeko 官方发布", archive:"XingYunStar 社区存档", offline:"离线安装"};
+const sources = ["official","archive","recovery"];
+const names = {official:"NapNeko 官方发布", archive:"XingYunStar 社区存档", recovery:"猫窝备用源", offline:"离线安装"};
 const qqSources = {tencent:"腾讯官方", archive:"Rodert 社区存档"};
 const qqVersion = "Windows x64 QQ 9.9.33.52230";
 const fileNames = ["NapCat.Shell.zip", "NapCat.Shell.Windows.OneKey.zip", "QQ.exe"];
@@ -9,7 +10,7 @@ const busyPhases = ["preparing","downloading","verifying","installing"];
 const base = window.__NAPCAT_CTRL_BASE__;
 let statusData, catalog, selected, busy = false, scanning = false, toastId, timer;
 let lastPhase = "", opening = false, currentPoll;
-let choosingVersion = false, uploading = false;
+let choosingVersion = false, uploading = "";
 
 function error(message) {
   $("alert").hidden = !message;
@@ -61,26 +62,36 @@ async function api(path, payload, timeout = 20000) {
   return data;
 }
 const mb = n => (n / 1048576).toFixed(1) + " MiB";
-const choice = src => catalog?.choices.find(item => item.source === src && qqSources[item.qq_source]);
+const choice = src => catalog?.choices.find(item => item.source === src &&
+  (src === "recovery" ? item.qq_source === "offline" : qqSources[item.qq_source]));
 const active = () => busy || busyPhases.includes(statusData?.job?.phase) || statusData?.starting;
 const managed = () => statusData?.online && !statusData.external;
 const canInstall = () => statusData && !statusData.external && !statusData.online && !active() && catalog?.windows !== false;
 
+function installError(message, source) {
+  if (!/下载(失败|超时|中断)/.test(message)) return message;
+  if (source === "official" || source === "archive") {
+    return message + " 请在「版本与来源」选择「猫窝备用源」，只需手选 QQ 安装包。";
+  }
+  return source === "recovery" ? message + " 如已有三份原包，可选择「离线安装」。" : message;
+}
 function renderChoices() {
   if (!catalog) return;
   const items = $("choices");
   items.replaceChildren();
-  for (const src of ["official","archive"]) {
+  for (const src of sources) {
     const item = choice(src);
+    if (src === "recovery" && !item) continue;
     const row = document.createElement("div");
     row.className = "row " + src + (!item ? " disabled" : "");
     row.dataset.source = src;
     const pick = document.createElement("button");
     pick.className = "pick";
-    pick.innerHTML = '<span class="src-icon">' + icon(src === "official" ? "cloud" : "archive") +
+    pick.innerHTML = '<span class="src-icon">' + icon({official:"cloud",archive:"archive",recovery:"folder"}[src]) +
       '</span><span><strong>' + names[src] + '<em></em></strong><small></small></span><span class="tiny"></span>';
     pick.querySelector("em").textContent = item?.version || "";
-    pick.querySelector("small").textContent = item ? "QQ 来自" + qqSources[item.qq_source] + " · 共 " + mb(item.size)
+    pick.querySelector("small").textContent = src === "recovery" ? "GitHub 下载 35.2 MiB · 手选 QQ 安装包"
+      : item ? "QQ 来自" + qqSources[item.qq_source] + " · 共 " + mb(item.size)
       : src === "official" ? ({empty:"暂无可下载版本", unreachable:"暂时无法访问官方发布页", invalid:"缺少可核验的发行信息"}[catalog.official_status] || "暂不可用")
       : "社区存档暂不可用";
     pick.onclick = () => {
@@ -138,9 +149,9 @@ function render() {
     [badge,title,subtitle] = ["端口占用","6099 端口被占用","其他实例正在使用 6099 端口，猫窝不会接管。请先退出该程序，再重新检查并" + (s.installed ? "启动。" : "安装。")];
     [button,glyph,action] = ["重新检查","refresh",poll];
   } else if (!$("progress").hidden) {
-    const phase = uploading && (job.source !== "offline" || !busyPhases.includes(job.phase)) ? "uploading" : job.phase;
-    badge = names[uploading ? "offline" : job.source] || "安装中";
-    title = {uploading:"正在提交离线包", preparing:"正在准备安装", downloading:"正在下载", verifying:"正在校验安装包", installing:"正在安装 NapCat"}[phase];
+    const phase = uploading && (job.source !== uploading || !busyPhases.includes(job.phase)) ? "uploading" : job.phase;
+    badge = names[uploading || job.source] || "安装中";
+    title = {uploading:"正在提交给本机", preparing:"正在准备安装", downloading:"正在下载", verifying:"正在校验安装包", installing:"正在安装 NapCat"}[phase];
     subtitle = phase === "installing" ? "正在准备独立目录，不会改动日常使用的 QQ。" : "两份 NapCat ZIP 和 QQ 安装程序都要通过 SHA-256 校验。";
     const bar = $("progress").querySelector("progress");
     const measured = (phase === "downloading" || phase === "verifying") && job.total;
@@ -166,8 +177,13 @@ function render() {
   } else {
     badge = names[selected];
     title = switching ? (s.version === item.version ? "重新安装 NapCat" : "安装另一版本") : "安装 NapCat";
-    subtitle = "一次下载 NapCat 和独立 QQ，共 " + mb(item.size) + "。安装完成后由你启动。";
-    [button,glyph,action] = ["下载并安装","download",() => submit(item)];
+    if (selected === "recovery") {
+      subtitle = "从猫窝 GitHub 下载两份 NapCat ZIP，共 35.2 MiB。QQ 安装包只提交给本机。";
+      [button,glyph,action] = ["选择 QQ 安装包","folder",() => $("qqFile").click()];
+    } else {
+      subtitle = "一次下载 NapCat 和独立 QQ，共 " + mb(item.size) + "。安装完成后由你启动。";
+      [button,glyph,action] = ["下载并安装","download",() => submit(item)];
+    }
   }
   $("badge").textContent = badge;
   $("badge").classList.toggle("on", !!on);
@@ -200,7 +216,7 @@ async function scan(clear=false) {
   render();
   try {
     catalog = await api("releases", undefined, 40000);
-    if (clear || !choice(selected)) {selected = choice("official") ? "official" : "archive";choosingVersion = false;}
+    if (clear || !choice(selected)) {selected = sources.find(choice);choosingVersion = false;}
     renderChoices();
     if(clear && catalog.note) toast(catalog.note);
   } catch(e) {
@@ -218,8 +234,9 @@ function poll() {
       statusData = await api("status");
       const s = statusData, phase = s.job?.phase || "idle";
       if (lastPhase !== phase) {
-        if (phase === "error") error(s.job.error);
+        if (phase === "error") error(installError(s.job.error, s.job.source));
         if (phase === "installed") {
+          error("");
           choosingVersion=false;
           if (lastPhase && !s.external) toast("已安装，点击启动后再扫码。");
         }
@@ -248,26 +265,27 @@ async function perform(fn) {
     busy=false;render();
   }
 }
-async function install(version, details, form) {
+async function install(version, details, form, source = form.source) {
   if (!canInstall()) return;
   const reinstall = statusData.installed && statusData.version === version;
-  const offline = form instanceof FormData;
-  const title = reinstall ? "重新安装 NapCat" : offline ? "离线安装 NapCat" : "下载并安装 NapCat";
+  const title = reinstall ? "重新安装 NapCat" : source === "offline" ? "离线安装 NapCat" : "下载并安装 NapCat";
   const message = details + (reinstall ? "\n将重建当前版本的独立运行目录。" : "") +
     "\n\n三个文件均须通过 SHA-256 校验，仅供本次安装。安装后不会自动启动或登录。";
   if (!await confirmAction(title, message, reinstall ? "确认重装" : "确认安装") || !canInstall()) return;
   await perform(async () => {
-    uploading = offline;
+    uploading = form instanceof FormData ? source : "";
     lastPhase = "preparing";
-    if (offline && !currentPoll) {
+    if (uploading && !currentPoll) {
       clearTimeout(timer);
       timer = setTimeout(poll, 750);
     }
     render();
     try {
-      const data = uploading ? await api("import", form, 240000) : await api("setup", form);
+      const data = source === "recovery" ? await api("recover", form, 240000)
+        : source === "offline" ? await api("import", form, 240000) : await api("setup", form);
       if (data.job) statusData.job = data.job;
-    } finally {uploading = false;}
+    } catch (e) {throw Error(installError(e.message, source));}
+    finally {uploading = "";}
   });
 }
 function submit({source, version, size, qq_source}) {
@@ -276,13 +294,39 @@ function submit({source, version, size, qq_source}) {
     "\n两份 NapCat ZIP 和一份 QQ 安装程序，共 " + mb(size) + "。";
   return install(version, details, {action:"install", source, version, qq_source});
 }
+function fileSizeMatches(file, key) {
+  const size = catalog?.upload_sizes?.[key];
+  if (!size || file.size === size) return true;
+  error((key === "QQ.exe" ? qqVersion : key) + " 应为 " + size + " 字节。请确认版本和文件完整性。");
+  return false;
+}
+$("qqFile").onchange = () => {
+  const files = [...$("qqFile").files];
+  $("qqFile").value = "";
+  const item = choice("recovery");
+  if (!files.length || !canInstall() || selected !== "recovery" || !item) return;
+  const file = files[0];
+  if (files.length !== 1 || !file.size || !/\.exe$/i.test(file.name)) {
+    error("请只选择一个 " + qqVersion + " 原版安装程序（EXE 可改名）。");
+    return;
+  }
+  if (!fileSizeMatches(file, "QQ.exe")) return;
+  const details = "NapCat " + item.version + " · 猫窝备用源（GitHub）\n下载两份 NapCat ZIP，共 35.2 MiB。\n\n" +
+    qqVersion + " · 手动选择\n" + file.name + " · " + mb(file.size) + "\nQQ 安装包只提交给本机猫窝，不会上传到 GitHub。";
+  const form = new FormData();
+  form.append("QQ.exe", file, "QQ.exe");
+  return install(item.version, details, form, "recovery");
+};
 $("files").onchange = () => {
   const files = [...$("files").files];$("files").value="";
   if (!files.length || !canInstall()) return;
   const form = new FormData();
   for (const file of files) {
     const key = /\.exe$/i.test(file.name) ? "QQ.exe" : file.name;
-    if (fileNames.includes(key) && file.size > 0) form.append(key, file, key);
+    if (fileNames.includes(key) && file.size > 0) {
+      if (!fileSizeMatches(file, key)) return;
+      form.append(key, file, key);
+    }
   }
   if (files.length !== 3 || !fileNames.every(name => form.has(name))) {
     error("请一次选择 v4.18.42 的 NapCat.Shell.zip、NapCat.Shell.Windows.OneKey.zip 和 " + qqVersion + " 安装程序（EXE 可改名）。");
@@ -290,7 +334,7 @@ $("files").onchange = () => {
   }
   const details = "NapCat v4.18.42 · 手动选择的原始文件\n" + qqVersion + " · 手动选择\n\n" +
     files.map(f=>f.name).join("\n") + "\n共 " + mb(files.reduce((sum, f)=>sum + f.size, 0)) + "。";
-  return install("v4.18.42", details, form);
+  return install("v4.18.42", details, form, "offline");
 };
 function start(){
   if (statusData?.external || !statusData?.installed || managed()) return;

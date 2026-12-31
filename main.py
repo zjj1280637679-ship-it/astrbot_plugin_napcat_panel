@@ -196,7 +196,7 @@ def _hidden_popen(cmd: list[str], cwd: str, env: dict[str, str] | None = None) -
     "astrbot_plugin_napcat_panel",
     "zjj1280637679-ship-it",
     "在同一个侧边栏下载、校验、安装和使用 NapCat，连接已有的 OneBot。",
-    "2.2.0",
+    "2.2.1",
 )
 class NapCatPanelPlugin(Star):
     def __init__(self, context: Context) -> None:
@@ -446,6 +446,7 @@ class NapCatPanelPlugin(Star):
         app.router.add_get("/_ncpanel/releases", self._releases)
         app.router.add_post("/_ncpanel/setup", self._submit)
         app.router.add_post("/_ncpanel/import", self._import)
+        app.router.add_post("/_ncpanel/recover", self._import)
         app.router.add_post("/_ncpanel/connect", self._connect)
         app.router.add_route("*", "/{tail:.*}", self._handle_proxy)
         return app
@@ -506,13 +507,12 @@ class NapCatPanelPlugin(Star):
 
     async def _import(self, request: web.Request) -> web.Response:
         await self._require_idle()
-        self.setup.submit_offline(request)
-        task = self.setup.task
+        received = self.setup.submit_offline(request, recovery=request.path == "/_ncpanel/recover")
         job = self.setup.job
-        await asyncio.shield(task)
-        if job["phase"] != "installed":
-            raise ValueError(job.get("error", "离线安装未完成。"))
-        return web.json_response({"ok": True, "job": job.copy()})
+        await received.wait()
+        if job["phase"] == "error":
+            raise ValueError(job.get("error", "安装未完成。"))
+        return web.json_response({"ok": True, "job": job.copy()}, status=202)
 
     async def _connect(self, _request: web.Request) -> web.Response:
         await self._require_owner()

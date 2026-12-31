@@ -13,6 +13,7 @@ import aiohttp
 
 OFFICIAL = "NapNeko/NapCatQQ"
 ARCHIVE = "XingYunStar/NapCatQQ"
+RECOVERY = "zjj1280637679-ship-it/napcatqq-archive"
 API = f"https://api.github.com/repos/{OFFICIAL}/releases"
 SHELL = "NapCat.Shell.zip"
 LAUNCHER = "NapCat.Shell.Windows.OneKey.zip"
@@ -54,6 +55,11 @@ def _archive(qq_source: str) -> dict:
 def offline_choice() -> dict:
     """Pinned metadata only, for user-initiated imports in the panel."""
     return {**_archive("offline"), "source": "offline"}
+
+
+def recovery_choice() -> dict:
+    """Opt-in archive for the two NapCat files only. QQ must be supplied by the user."""
+    return {**offline_choice(), "source": "recovery"}
 
 
 def _url(repo: str, version: str, name: str) -> str:
@@ -204,9 +210,9 @@ async def _download(
 ) -> None:
     name = target.name
     if name == QQ:
-        url = QQ_TENCENT if choice["qq_source"] == "tencent" else QQ_ARCHIVE
+        url = {"tencent": QQ_TENCENT, "archive": QQ_ARCHIVE}[choice["qq_source"]]
     else:
-        repo = OFFICIAL if choice["source"] == "official" else ARCHIVE
+        repo = {"official": OFFICIAL, "archive": ARCHIVE, "recovery": RECOVERY}[choice["source"]]
         url = _url(repo, choice["version"], name)
     expected = choice["sizes"][name]
     for _ in range(4):
@@ -242,11 +248,43 @@ async def obtain(choice: dict, dest: Path, progress: Progress) -> Path:
     _validate(choice)
     if dest.is_symlink() or dest.is_junction() or not dest.is_dir() or any(dest.iterdir()):
         raise ValueError("下载需要新建的空临时目录。")
+    return await _fetch_into(choice, dest, progress)
+
+
+def _verify_uploaded_qq(dest: Path) -> None:
+    if dest.is_symlink() or dest.is_junction() or not dest.is_dir():
+        raise ValueError("请选择有效的 QQ.exe 上传目录。")
+    if [entry.name for entry in dest.iterdir()] != [QQ]:
+        raise ValueError("备用下载目录中只能有你提供的 QQ.exe。")
+    qq = dest / QQ
+    if qq.is_symlink() or not qq.is_file() or qq.stat().st_size != QQ_SIZE:
+        raise ValueError(f"请提供 QQ {QQ_VERSION} x64 完整安装包 QQ.exe。")
+    with qq.open("rb") as file:
+        if hashlib.file_digest(file, "sha256").hexdigest() != QQ_SHA256:
+            raise ValueError("QQ.exe 未通过 SHA-256 校验，已取消备用下载。")
+
+
+async def obtain_recovery(choice: dict, dest: Path, progress: Progress) -> Path:
+    """Accept only the pinned manifest; never fetch QQ or use a URL from the caller."""
+    fixed = recovery_choice()
+    if choice != fixed:
+        raise ValueError("备用归档版本或校验信息不匹配，请刷新后重新选择。")
+    try:
+        await asyncio.to_thread(_verify_uploaded_qq, dest)
+    except OSError:
+        raise ValueError("无法读取上传的 QQ.exe，请重新上传。") from None
+    return await _fetch_into(fixed, dest, progress)
+
+
+async def _fetch_into(choice: dict, dest: Path, progress: Progress) -> Path:
+    recovery = choice["source"] == "recovery"
+    names = (SHELL, LAUNCHER) if recovery else NAMES
+    offset = QQ_SIZE if recovery else 0
     created: list[Path] = []
     complete = False
     name = SHELL
     try:
-        progress(0, choice["size"])
+        progress(offset, choice["size"])
         async with (
             asyncio.timeout(DOWNLOAD_LIMIT),
             aiohttp.ClientSession(
@@ -255,8 +293,7 @@ async def obtain(choice: dict, dest: Path, progress: Progress) -> Path:
                 auto_decompress=False,
             ) as client,
         ):
-            offset = 0
-            for name in NAMES:
+            for name in names:
                 await _download(client, choice, dest / name, offset, progress, created)
                 offset += choice["sizes"][name]
         complete = True

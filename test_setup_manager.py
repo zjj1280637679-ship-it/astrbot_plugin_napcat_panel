@@ -154,3 +154,75 @@ class CleanSetup(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.manager.job["phase"],"error")
             self.assertFalse(list(self.root.glob(".job-*")))
         self.install.assert_not_called()
+
+    async def test_recovery_needs_explicit_qq_and_no_url(self):
+        info = await self.manager.catalog()
+        choice = info["choices"][-1]
+        self.assertEqual((choice["source"], choice["qq_source"]), ("recovery", "offline"))
+        with self.assertRaises(ValueError):
+            self.manager.submit({**self.data, "source": "recovery", "qq_source": "offline"})
+        request = self.upload_request(self.raw)
+        request.content_length = len(self.raw["QQ.exe"]) + 65537
+        with self.assertRaises(ValueError):
+            self.manager.submit_offline(request, recovery=True)
+        self.assertFalse(self.manager.busy)
+
+    async def test_recovery_receives_only_qq_then_fetches_napcat(self):
+        async def recover(choice, stage, progress):
+            self.assertEqual([f.name for f in stage.iterdir()], ["QQ.exe"])
+            self.assertEqual((stage / "QQ.exe").read_bytes(), self.raw["QQ.exe"])
+            for key, data in self.raw.items():
+                if key != "QQ.exe":
+                    (stage / key).write_bytes(data)
+            progress(choice["size"], choice["size"])
+
+        with patch.object(sm.releases, "obtain_recovery", side_effect=recover) as fetch:
+            self.manager.submit_offline(self.upload_request({"QQ.exe": self.raw["QQ.exe"]}), recovery=True)
+            await self.manager.task
+            fetch.assert_awaited_once()
+        self.assertEqual(self.manager.job["phase"], "installed")
+        state = json.loads((self.root / "active.json").read_bytes())
+        self.assertEqual((state["source"], state["qq_source"]), ("recovery", "offline"))
+        self.assertEqual(self.manager.shell, sm.SetupManager(self.root).shell)
+        self.assertFalse(list(self.root.glob(".job-*")))
+        self.obtain.assert_not_awaited()
+
+    async def test_recovery_stops_before_network_for_invalid_upload(self):
+        with patch.object(sm.releases, "obtain_recovery", new=AsyncMock()) as fetch:
+            for files in (self.raw, {}, {"QQ.exe": b"broken"}, {"../QQ.exe": b"broken"}):
+                self.manager.submit_offline(self.upload_request(files), recovery=True)
+                await self.manager.task
+                self.assertEqual(self.manager.job["phase"], "error")
+                self.assertFalse(list(self.root.glob(".job-*")))
+            fetch.assert_not_awaited()
+        self.install.assert_not_called()
+
+    async def test_upload_ack_does_not_wait_for_slow_backup(self):
+        finish = asyncio.Event()
+
+        async def wait_for_site(choice, stage, progress):
+            await finish.wait()
+            raise RuntimeError("offline")
+
+        with patch.object(sm.releases, "obtain_recovery", side_effect=wait_for_site):
+            received = self.manager.submit_offline(self.upload_request({"QQ.exe": self.raw["QQ.exe"]}), recovery=True)
+            await asyncio.wait_for(received.wait(), 2)
+            self.assertTrue(self.manager.busy)
+            finish.set()
+            await self.manager.task
+        self.assertEqual(self.manager.job["phase"], "error")
+        self.assertFalse(list(self.root.glob(".job-*")))
+
+    async def test_stalled_upload_releases_lock(self):
+        with patch.object(sm, "UPLOAD_TIMEOUT", .03), patch.object(
+            self.manager, "_receive", new_callable=AsyncMock
+        ) as stream:
+            async def stall(*_):
+                await asyncio.Event().wait()
+            stream.side_effect = stall
+            received = self.manager.submit_offline(self.upload_request(self.raw))
+            await asyncio.wait_for(received.wait(), 2)
+        self.assertFalse(self.manager.busy)
+        self.assertIn("超时", self.manager.job["error"])
+        self.assertFalse(list(self.root.glob(".job-*")))
+        self.install.assert_not_called()

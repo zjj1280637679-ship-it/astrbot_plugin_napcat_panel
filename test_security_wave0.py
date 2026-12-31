@@ -98,7 +98,7 @@ class TestNapCatPanelWave0Security(AioHTTPTestCase):
 
     async def test_control_auth_and_reject_arbitrary_install_source(self):
         headers = {"Host": self._valid_host(), "Origin": "null"}
-        for route in ("setup", "import", "connect", "start"):
+        for route in ("setup", "import", "recover", "connect", "start"):
             result = await self.client.post("/_ncpanel/" + route, headers=headers)
             self.assertEqual(result.status, 401)
         self.plugin._owner.return_value = "free"

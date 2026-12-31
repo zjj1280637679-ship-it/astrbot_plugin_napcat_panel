@@ -71,7 +71,7 @@
   <div class="consoleBar"><span id="liveState"></span><button class="primary slim" id="linkBot" hidden>连接 OneBot</button><button class="bare" id="reloadFrame"><svg><use href="#refresh"/></svg>刷新控制台</button></div>
   <iframe id="ncFrame" title="NapCat 控制台" referrerpolicy="no-referrer"></iframe>
  </section>
- <footer><span>NapCat 猫窝 · 2.2.0</span><span id="foot">本机运行</span></footer>
+ <footer><span>NapCat 猫窝 · 2.2.1</span><span id="foot">本机运行</span></footer>
 </div>
 <dialog id="dialog" aria-labelledby="dialogHeading" aria-describedby="dialogBody">
  <form method="dialog">
@@ -80,6 +80,7 @@
  </form>
 </dialog>
 <input type="file" hidden multiple id="files" accept=".zip,.exe">
+<input type="file" hidden id="qqFile" accept=".exe">
 <output id="toast" hidden aria-live="polite"></output>
 <script src="./local_auth.js"></script>
 <script src="./panel.js"></script>

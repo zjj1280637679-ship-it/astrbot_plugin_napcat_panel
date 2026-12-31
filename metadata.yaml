@@ -1,7 +1,7 @@
 name: astrbot_plugin_napcat_panel
 display_name: "NapCat 猫窝"
 desc: "在侧边栏从零下载并安装 NapCat 和配套 QQ，扫码后连接 OneBot。只管理猫窝自己安装的副本。"
-version: "2.2.0"
+version: "2.2.1"
 author: zjj1280637679-ship-it
 repo: https://github.com/zjj1280637679-ship-it/astrbot_plugin_napcat_panel
 astrbot_version: ">=4.30.5"

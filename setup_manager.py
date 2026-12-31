@@ -17,6 +17,9 @@ from . import portable_install as installer
 from . import release_source as releases
 
 
+UPLOAD_TIMEOUT = 180
+
+
 class SetupManager:
     def __init__(self, root: Path):
         self.root = root
@@ -64,10 +67,11 @@ class SetupManager:
             self.choices = reply["choices"]
             return {
                 "ok": True, "windows": os.name == "nt",
+                "upload_sizes": releases.offline_choice()["sizes"],
                 "official_status": reply["official_status"], "note": reply["note"],
                 "choices": [
                     {k: choice[k] for k in ("source", "version", "size", "qq_source")}
-                    for choice in self.choices
+                    for choice in (*self.choices, releases.recovery_choice())
                 ],
             }
 
@@ -87,19 +91,26 @@ class SetupManager:
             raise ValueError("可用版本或来源有变化，请重新检查。")
         return self._begin(choice)
 
-    def submit_offline(self, request: web.Request) -> dict:
+    def submit_offline(self, request: web.Request, *, recovery: bool = False) -> asyncio.Event:
         self._check()
-        choice = releases.offline_choice()
+        choice = releases.recovery_choice() if recovery else releases.offline_choice()
+        expected = choice["sizes"][releases.QQ] if recovery else choice["size"]
         if request.content_type != "multipart/form-data" or not request.content_length or not (
-            choice["size"] < request.content_length <= choice["size"] + 65536
+            expected < request.content_length <= expected + 65536
         ):
+            if recovery:
+                raise ValueError("请只选择配套的 QQ 9.9.33.52230 x64 原版安装包。")
             raise ValueError("请一次选择完整的三份原始安装包。")
-        return self._begin(choice, request)
+        received = asyncio.Event()
+        self._begin(choice, request, received)
+        self.task.add_done_callback(lambda _: received.set())
+        return received
 
-    def _begin(self, choice: dict, request: web.Request | None = None) -> dict:
+    def _begin(self, choice: dict, request: web.Request | None = None,
+               received: asyncio.Event | None = None) -> dict:
         self.job = {"phase": "preparing", "source": choice["source"], "version": choice["version"],
                     "qq_source": choice["qq_source"], "done": 0, "total": choice["size"]}
-        self.task = asyncio.create_task(self._run(choice, request))
+        self.task = asyncio.create_task(self._run(choice, request, received))
         self.task.add_done_callback(self._finished)
         return {"ok": True, "job": self.job.copy()}
 
@@ -108,13 +119,16 @@ class SetupManager:
             self.job.update(phase="error", error="任务已中断，请重新选择。")
 
     async def _receive(self, request: web.Request, choice: dict, stage: Path) -> None:
-        """Form field names select three fixed filenames. No client paths are used."""
+        """Only fixed installer field names are accepted. No client paths are used."""
         self.job.update(phase="verifying")
-        missing = set(choice["sizes"])
+        recovery = choice["source"] == "recovery"
+        missing = {releases.QQ} if recovery else set(choice["sizes"])
         reader = await request.multipart()
         async for item in reader:
             name = getattr(item, "name", None)
             if name not in missing:
+                if recovery:
+                    raise ValueError("备用源只接受一份 QQ 原版安装包。")
                 raise ValueError("请一次提供 QQ 安装程序和两个不同的 NapCat 原包。")
             missing.remove(name)
             digest, size = hashlib.sha256(), 0
@@ -129,7 +143,7 @@ class SetupManager:
             if size != choice["sizes"][name] or digest.hexdigest() != choice["digests"][name]:
                 raise ValueError(f"{name} 与支持版本的 SHA-256 不符。")
         if missing:
-            raise ValueError("请一次选择完整的三份安装包，缺少 " + "、".join(sorted(missing)))
+            raise ValueError("缺少安装文件 " + "、".join(sorted(missing)))
 
     def _publish(self, choice: dict, stage: Path) -> None:
         runs = self.root / "runs"
@@ -158,7 +172,7 @@ class SetupManager:
             tmp.unlink(missing_ok=True)
         self.shell, self.version = dest, version
 
-    async def _run(self, choice: dict, request: web.Request | None):
+    async def _run(self, choice: dict, request: web.Request | None, received: asyncio.Event | None):
         def progress(done, total):
             self.job.update(phase="downloading", done=done, total=total)
         try:
@@ -171,7 +185,15 @@ class SetupManager:
                     progress(0, choice["size"])
                     await releases.obtain(choice, stage, progress)
                 else:
-                    await self._receive(request, choice, stage)
+                    try:
+                        async with asyncio.timeout(UPLOAD_TIMEOUT):
+                            await self._receive(request, choice, stage)
+                    except TimeoutError:
+                        raise ValueError("提交安装包超时，请重新选择。") from None
+                    # Once the entire body is verified, the HTTP handler can leave.
+                    received.set()
+                    if choice["source"] == "recovery":
+                        await releases.obtain_recovery(choice, stage, progress)
                 self.job.update(phase="installing", done=choice["size"])
                 await asyncio.to_thread(self._publish, choice, stage)
                 self.job.update(phase="installed")

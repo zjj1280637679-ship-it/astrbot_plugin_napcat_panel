@@ -220,6 +220,91 @@ class ReleaseTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(http.calls), 4)
         self.assertFalse(list(self.dest.iterdir()))
 
+    def sample_recovery(self):
+        # Tiny test payloads with the same validation and transport as the real release.
+        choice = {
+            **self.small_choice(),
+            "source": "recovery",
+            "qq_source": "offline",
+            "version": "v4.18.42",
+        }
+        self.enterContext(patch.object(rs, "recovery_choice", return_value=choice))
+        (self.dest / rs.QQ).write_bytes(SAMPLES[rs.QQ])
+        return choice
+
+    async def test_recovery_is_explicit_and_pinned(self):
+        choice = rs.recovery_choice()
+        self.assertEqual(choice, {**rs.offline_choice(), "source": "recovery"})
+        self.assertEqual(choice["version"], "v4.18.42")
+        self.assertEqual(
+            choice["digests"][rs.SHELL],
+            "02e5ff0f79916c1e04c81c1b4590056406fb4293f1f1300c955e71fd08b2829d",
+        )
+        self.assertEqual(
+            choice["digests"][rs.LAUNCHER],
+            "46c3ec155aa61f12e89bbf97013a21243d00b0019b5565992a88852d7627f39c",
+        )
+        with self.assertRaises(ValueError):
+            await rs.obtain(choice, self.dest, quiet)
+        for change in (
+            {"url": "https://untrusted.invalid/pkg"},
+            {"qq_source": "archive"},
+            {"version": "v4.19.0"},
+            {"digests": {**choice["digests"], rs.QQ: "0" * 64}},
+        ):
+            with self.assertRaisesRegex(ValueError, "备用归档"):
+                await rs.obtain_recovery({**choice, **change}, self.dest, quiet)
+        self.client.assert_not_called()
+
+    async def test_recovery_requires_only_verified_upload_before_network(self):
+        self.small_choice()
+        qq = self.dest / rs.QQ
+        for data in (None, b"short", b"x" * len(SAMPLES[rs.QQ]), SAMPLES[rs.QQ]):
+            if data:
+                qq.write_bytes(data)
+            if data == SAMPLES[rs.QQ]:
+                (self.dest / "extra").write_bytes(b"do not touch")
+            with self.assertRaisesRegex(ValueError, "QQ.exe"):
+                await rs.obtain_recovery(rs.recovery_choice(), self.dest, quiet)
+            if data:
+                self.assertEqual(qq.read_bytes(), data)
+        self.client.assert_not_called()
+
+    async def test_recovery_gets_two_files_only_and_counts_qq(self):
+        choice = self.sample_recovery()
+        http = self.responses(Reply(SAMPLES[rs.SHELL]), Reply(SAMPLES[rs.LAUNCHER]))
+        progress = []
+        dest = await rs.obtain_recovery(
+            choice, self.dest, lambda n, total: progress.append((n, total))
+        )
+        self.assertEqual(dest, self.dest)
+        self.assertEqual(
+            http.calls,
+            [
+                "https://github.com/zjj1280637679-ship-it/napcatqq-archive/releases/download/v4.18.42/NapCat.Shell.zip",
+                "https://github.com/zjj1280637679-ship-it/napcatqq-archive/releases/download/v4.18.42/NapCat.Shell.Windows.OneKey.zip",
+            ],
+        )
+        self.assertEqual({p.name: p.read_bytes() for p in dest.iterdir()}, SAMPLES)
+        self.assertEqual(progress[0], (rs.QQ_SIZE, choice["size"]))
+        self.assertEqual(progress[-1], (choice["size"], choice["size"]))
+        self.assertEqual(progress, sorted(progress))
+
+    async def test_recovery_failure_preserves_only_user_qq(self):
+        choice = self.sample_recovery()
+        for bad, expected in [
+            (Reply(code=404), RuntimeError),
+            (Reply(b"X" * len(SAMPLES[rs.LAUNCHER])), ValueError),
+            (asyncio.CancelledError(), asyncio.CancelledError),
+        ]:
+            http = self.responses(Reply(SAMPLES[rs.SHELL]), bad)
+            with self.assertRaises(expected):
+                await rs.obtain_recovery(choice, self.dest, quiet)
+            self.assertEqual(len(http.calls), 2)
+            self.assertEqual(
+                {p.name: p.read_bytes() for p in self.dest.iterdir()}, {rs.QQ: SAMPLES[rs.QQ]}
+            )
+
     async def test_total_timeout(self):
         class Slow(Reply):
             async def iter_chunked(self, _):
