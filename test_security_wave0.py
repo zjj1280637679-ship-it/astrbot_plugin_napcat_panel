@@ -4,7 +4,7 @@ import hashlib
 from pathlib import Path
 import sys
 import unittest
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from aiohttp import web
 from aiohttp.test_utils import AioHTTPTestCase, TestServer
@@ -46,14 +46,11 @@ class TestNapCatPanelWave0Security(AioHTTPTestCase):
         upstream_url = f"http://127.0.0.1:{self._upstream.port}"
 
         ctx = MagicMock()
-        self.plugin = NapCatPanelPlugin(
-            ctx,
-            {
-                "webui_url": upstream_url,
-                "control_port": 8131,
-                "skip_local_auth_sync": True,
-            },
-        )
+        self.plugin = NapCatPanelPlugin(ctx)
+        self.plugin.webui_url = upstream_url
+        self.plugin._owner = AsyncMock(return_value="owned")
+        self.plugin.connection = MagicMock()
+        self.plugin.connection.status = AsyncMock(return_value={"qq": "unknown", "bot": "none", "can_link": False, "port": None})
         self.plugin._read_napcat_token = lambda: "mock_webui_token_12345"  # type: ignore[method-assign]
         self.plugin._fetch_napcat_credential = AsyncMock(return_value="mock_jwt_cred_xyz")  # type: ignore[method-assign]
         app = self.plugin._build_control_app()
@@ -67,6 +64,51 @@ class TestNapCatPanelWave0Security(AioHTTPTestCase):
 
     def _valid_host(self) -> str:
         return f"127.0.0.1:{self.plugin.control_port}"
+
+    async def test_windows_launcher_uses_matching_shell_cwd_and_portable_qq(self):
+        shell = Path("private")
+        nd = shell / "versions/9.9.33-52230/resources/app/napcat"
+        self.plugin._is_napcat_online = AsyncMock(return_value=True)
+        with patch("astrbot_plugin_napcat_panel.main.shell_core", return_value=nd), \
+             patch("astrbot_plugin_napcat_panel.main._hidden_popen") as launch:
+            self.assertTrue((await self.plugin._launch_shell(shell))["ok"])
+        self.assertEqual(launch.call_args.args, ([
+            str(nd / "NapCatWinBootMain.exe"), str(shell / "QQ.exe"),
+            str(nd / "NapCatWinBootHook.dll")
+        ], str(nd)))
+        self.assertEqual(launch.call_args.kwargs["env"]["NAPCAT_MAIN_PATH"], str(nd / "napcat.mjs"))
+
+    async def test_reject_uninstalled_start_and_external_instance(self):
+        headers = {"Host": self._valid_host(), "Origin": "null", "X-NapCat-Ctrl-Token": self.plugin._ctrl_token}
+        self.plugin.setup.shell = None
+        self.plugin._owner.return_value = "external"
+        external = await self.client.get("/_ncpanel/status", headers=headers)
+        info = await external.json()
+        self.assertTrue(info["external"])
+        self.assertFalse(info["online"])
+        self.assertFalse(info["can_link"])
+        refused = await self.client.post("/_ncpanel/start", headers=headers)
+        self.assertEqual(refused.status, 409)
+        self.assertIn("其他", (await refused.json())["error"])
+        self.plugin._owner.return_value = "free"
+        self.plugin._is_napcat_online = AsyncMock(return_value=False)
+        missing = await self.client.post("/_ncpanel/start", headers=headers)
+        self.assertEqual(missing.status, 409)
+        self.assertIn("还没有安装", (await missing.json())["error"])
+
+    async def test_control_auth_and_reject_arbitrary_install_source(self):
+        headers = {"Host": self._valid_host(), "Origin": "null"}
+        for route in ("setup", "import", "connect", "start"):
+            result = await self.client.post("/_ncpanel/" + route, headers=headers)
+            self.assertEqual(result.status, 401)
+        self.plugin._owner.return_value = "free"
+        headers["X-NapCat-Ctrl-Token"] = self.plugin._ctrl_token
+        result = await self.client.post("/_ncpanel/setup", json={
+            "source": "archive", "version": "v4.18.42", "action": "download", "url": "file:///unknown",
+        }, headers=headers)
+        self.assertEqual(result.status, 400)
+        self.assertFalse((await result.json())["ok"])
+        self.assertIsNone(self.plugin.setup.task)
 
     async def test_01_dns_rebinding_host_and_evil_origin_blocked(self) -> None:
         # 1) DNS Rebinding Host -> 403
@@ -176,53 +218,11 @@ class TestNapCatPanelWave0Security(AioHTTPTestCase):
                 "X-NapCat-Ctrl-Token": self.plugin._ctrl_token,
             },
         )
-        self.assertEqual(r_rev.status, 200)
-        self.assertEqual((await r_rev.json())["webui_token"], "mock_webui_token_12345")
+        self.assertIn(r_rev.status, (401, 404))
+        self.assertNotIn("mock_webui_token_12345", await r_rev.text())
 
         h_after = hashlib.sha256(la_path.read_bytes()).hexdigest() if la_path.exists() else None
         self.assertEqual(h_before, h_after)
-
-    async def test_05_qr_adapter_launch_cooldown_and_ws_connected_reset(self) -> None:
-        import asyncio
-        import tempfile
-        from unittest.mock import patch
-        from astrbot_plugin_napcat_panel import napcat_qr_adapter as qr_mod
-
-        with tempfile.TemporaryDirectory() as td_str:
-            td = Path(td_str)
-            (td / "NapCatWinBootMain.exe").write_bytes(b"stub")
-            adapter = qr_mod.NapCatQRAdapter(
-                {
-                    "id": "test_qr",
-                    "napcat_shell_dir": str(td),
-                    "auto_start_napcat": True,
-                },
-                {},
-                asyncio.Queue(),
-            )
-            adapter._is_napcat_process_running = lambda: False  # type: ignore[method-assign]
-            launched = []
-
-            def _fake_popen(cmd, cwd, env=None):
-                launched.append(cmd)
-                return None
-
-            with patch.object(qr_mod, "_hidden_popen", side_effect=_fake_popen):
-                ok1 = await adapter._maybe_launch_napcat()
-                ok2 = await adapter._maybe_launch_napcat()
-            self.assertTrue(ok1)
-            self.assertFalse(ok2)
-            self.assertEqual(len(launched), 1)
-
-            # _ws_connected live reflection & terminate reset
-            adapter.bot._wsr_api_clients = {"10001": object()}
-            self.assertTrue(adapter.get_stats()["napcat_qr"]["ws_connected"])
-            adapter.bot._wsr_api_clients = {}
-            adapter.bot._wsr_event_clients = set()
-            self.assertFalse(adapter.get_stats()["napcat_qr"]["ws_connected"])
-            adapter._ws_connected = True
-            await adapter.terminate()
-            self.assertFalse(adapter._ws_connected)
 
     async def test_06_sandboxed_origin_null_and_cookieless_embed_flow(self) -> None:
         # 1) Origin: null OPTIONS without auth header -> 403

@@ -1,21 +1,19 @@
 name: astrbot_plugin_napcat_panel
-display_name: "NapCat猫窝"
-desc: 把 NapCat 深度融进 AstrBot：注册原生「NapCat QQ (扫码直连)」平台适配器（支持在 AstrBot 机器人管理页直接弹出二维码扫码登录 QQ、优先免扫码快捷登录、并自动双向配通 OneBot v11 反向 WS，100% 兼容所有 QQ 插件），同时在侧栏原生内嵌官方 NapCat 控制台与静默启停控制栏（零 LLM 工具占用）。
-version: "2.0.2"
+display_name: "NapCat 猫窝"
+desc: "在侧边栏从零下载并安装 NapCat 和配套 QQ，扫码后连接 OneBot。只管理猫窝自己安装的副本。"
+version: "2.2.0"
 author: zjj1280637679-ship-it
 repo: https://github.com/zjj1280637679-ship-it/astrbot_plugin_napcat_panel
-astrbot_version: ">=4.0.0"
+astrbot_version: ">=4.30.5"
 support_platforms:
   - aiocqhttp
 tags:
   - napcat
   - qq
   - onebot
-  - qrcode
   - webui
-  - dashboard
 views:
   - name: dashboard
     target: plugin_page
-    title: "NapCat猫窝"
-    description: 内嵌 NapCat WebUI 与本机进程静默启停控制栏
+    title: "NapCat 猫窝"
+    description: "从安装到扫码，在这里管理本机 NapCat。"
