@@ -1,7 +1,7 @@
 name: astrbot_plugin_napcat_panel
 display_name: "NapCat 猫窝"
 desc: "一键连接机器人。登录 QQ 后点一下，猫窝自动填好已有 OneBot v11 的地址、端口和令牌。在 AstrBot 侧栏安装 NapCat 与 QQ，重开直达控制台。"
-version: "2.2.2"
+version: "2.2.3"
 author: zjj1280637679-ship-it
 repo: https://github.com/zjj1280637679-ship-it/astrbot_plugin_napcat_panel
 astrbot_version: ">=4.30.5"

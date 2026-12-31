@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 from pathlib import Path
 import sys
@@ -77,6 +78,29 @@ class TestNapCatPanelWave0Security(AioHTTPTestCase):
             str(nd / "NapCatWinBootHook.dll")
         ], str(nd)))
         self.assertEqual(launch.call_args.kwargs["env"]["NAPCAT_MAIN_PATH"], str(nd / "napcat.mjs"))
+
+    async def test_shutdown_during_owner_probe_does_not_launch_or_install(self):
+        entered, resume = asyncio.Event(), asyncio.Event()
+
+        async def pending_owner():
+            entered.set()
+            await resume.wait()
+            return "free"
+
+        self.plugin._owner = pending_owner
+        self.plugin.setup.shell = Path("fixture")
+        self.plugin._launch_shell = AsyncMock()
+        start = asyncio.create_task(self.plugin._start_napcat())
+        await asyncio.wait_for(entered.wait(), timeout=3)
+        shutdown = asyncio.create_task(self.plugin.terminate())
+        await asyncio.sleep(0)
+        self.assertFalse(shutdown.done())
+        resume.set()
+        result, _ = await asyncio.wait_for(asyncio.gather(start, shutdown), timeout=3)
+        self.assertFalse(result["ok"])
+        self.plugin._launch_shell.assert_not_awaited()
+        with self.assertRaisesRegex(ValueError, "关闭"):
+            await self.plugin._require_idle()
 
     async def test_reject_uninstalled_start_and_external_instance(self):
         headers = {"Host": self._valid_host(), "Origin": "null", "X-NapCat-Ctrl-Token": self.plugin._ctrl_token}

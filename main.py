@@ -196,7 +196,7 @@ def _hidden_popen(cmd: list[str], cwd: str, env: dict[str, str] | None = None) -
     "astrbot_plugin_napcat_panel",
     "zjj1280637679-ship-it",
     "一键连接机器人。登录 QQ 后点一下，猫窝自动填好已有 OneBot v11 的地址、端口和令牌。",
-    "2.2.2",
+    "2.2.3",
 )
 class NapCatPanelPlugin(Star):
     def __init__(self, context: Context) -> None:
@@ -205,6 +205,7 @@ class NapCatPanelPlugin(Star):
         self.webui_url = "http://127.0.0.1:6099"
         self.control_port = 8131
         self._launch_lock = asyncio.Lock()
+        self._closing = False
         self._next_start = 0.0
         self.connection = PanelConnection(context, self.webui_url, self._fetch_napcat_credential)
         self._ctrl_token = "nc_loc_" + secrets.token_urlsafe(24)
@@ -265,10 +266,14 @@ class NapCatPanelPlugin(Star):
             return False
 
     async def _start_napcat(self) -> dict[str, Any]:
+        if self._closing:
+            return {"ok": False, "error": "猫窝正在关闭，已取消启动。"}
         if self._launch_lock.locked() or self.setup.busy:
             return {"ok": False, "error": "安装或启动还没完成，请稍候。"}
         async with self._launch_lock:
             owner = await self._owner()
+            if self._closing:
+                return {"ok": False, "error": "猫窝正在关闭，已取消启动。"}
             if owner == "owned":
                 if self._read_napcat_token() and await self._is_napcat_online():
                     return {"ok": True, "already_running": True, "online": True}
@@ -425,6 +430,11 @@ class NapCatPanelPlugin(Star):
                         headers=cors_headers,
                     )
 
+            if self._closing:
+                return web.json_response(
+                    {"ok": False, "error": "猫窝正在关闭，请稍后重试。"},
+                    status=503, headers=cors_headers,
+                )
             try:
                 resp = await handler(request)
             except ValueError as exc:
@@ -493,6 +503,8 @@ class NapCatPanelPlugin(Star):
 
     async def _require_idle(self) -> None:
         owner = await self._owner()
+        if self._closing:
+            raise ValueError("猫窝正在关闭，已取消安装。")
         if self._launch_lock.locked() or time.monotonic() < self._next_start or owner == "owned":
             raise ValueError("请先退出当前的 NapCat，再进行全新安装。")
         if owner != "free":
@@ -518,6 +530,8 @@ class NapCatPanelPlugin(Star):
         await self._require_owner()
         if not self.setup.shell or not await self._is_napcat_online():
             raise ValueError("请先在猫窝启动 NapCat 并扫码。")
+        if self._closing:
+            raise ValueError("猫窝正在关闭，已取消连接。")
         result = await self.connection.connect()
         return web.json_response(result, status=200 if result.get("ok") else 409)
 
@@ -719,6 +733,7 @@ class NapCatPanelPlugin(Star):
             return web.json_response({"ok": False, "error": f"NapCat upstream error: {exc}"}, status=502)
 
     async def initialize(self) -> None:
+        self._closing = False
         if self._http_client is None or self._http_client.closed:
             self._http_client = aiohttp.ClientSession(auto_decompress=True)
         if self._runner is None:
@@ -736,6 +751,11 @@ class NapCatPanelPlugin(Star):
             logger.info(f"[napcat_panel] Sandbox-compatible NapCat proxy listening on http://127.0.0.1:{self.control_port}")
 
     async def terminate(self) -> None:
+        self._closing = True
+        # A launch may have started before the uninstall request. Let it settle
+        # before the manager checks which executables hold the data directory.
+        async with self._launch_lock:
+            pass
         if self.setup.task and not self.setup.task.done():
             if not self.setup.installing:
                 self.setup.task.cancel()
@@ -747,3 +767,14 @@ class NapCatPanelPlugin(Star):
         if self._http_client is not None and not self._http_client.closed:
             await self._http_client.close()
             self._http_client = None
+
+
+# Disabled plugins are imported without an instance. Bind only on an actual
+# AstrBot import so development tools and ordinary package imports stay inert.
+if __name__ == "data.plugins.astrbot_plugin_napcat_panel.main":
+    from astrbot.core.star.star_tools import StarTools
+
+    from .uninstall import attach_cleanup
+
+    if not attach_cleanup(getattr(StarTools, "_context", None), Path(__file__)):
+        logger.warning("[napcat_panel] Uninstall cleanup unavailable. Exit NapCat before deleting plugin data.")
