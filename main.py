@@ -195,8 +195,8 @@ def _hidden_popen(cmd: list[str], cwd: str, env: dict[str, str] | None = None) -
 @register(
     "astrbot_plugin_napcat_panel",
     "zjj1280637679-ship-it",
-    "在同一个侧边栏下载、校验、安装和使用 NapCat，连接已有的 OneBot。",
-    "2.2.1",
+    "一键连接机器人。登录 QQ 后点一下，猫窝自动填好已有 OneBot v11 的地址、端口和令牌。",
+    "2.2.2",
 )
 class NapCatPanelPlugin(Star):
     def __init__(self, context: Context) -> None:

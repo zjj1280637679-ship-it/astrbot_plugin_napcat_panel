@@ -9,8 +9,11 @@ const fileNames = ["NapCat.Shell.zip", "NapCat.Shell.Windows.OneKey.zip", "QQ.ex
 const busyPhases = ["preparing","downloading","verifying","installing"];
 const base = window.__NAPCAT_CTRL_BASE__;
 let statusData, catalog, selected, busy = false, scanning = false, toastId, timer;
-let lastPhase = "", opening = false, currentPoll;
-let choosingVersion = false, uploading = "";
+let lastPhase = "", currentPoll;
+let view = "auto", frameLoading = false, frameRequest = 0;
+let linking = false, linkDeadline = 0;
+const waitingForBot = () => Date.now() < linkDeadline;
+let choosingVersion = false, uploading = "", catalogChecked = false;
 
 function error(message) {
   $("alert").hidden = !message;
@@ -65,7 +68,7 @@ const mb = n => (n / 1048576).toFixed(1) + " MiB";
 const choice = src => catalog?.choices.find(item => item.source === src &&
   (src === "recovery" ? item.qq_source === "offline" : qqSources[item.qq_source]));
 const active = () => busy || busyPhases.includes(statusData?.job?.phase) || statusData?.starting;
-const managed = () => statusData?.online && !statusData.external;
+const managed = () => !!(statusData?.installed && statusData.online && !statusData.external);
 const canInstall = () => statusData && !statusData.external && !statusData.online && !active() && catalog?.windows !== false;
 
 function installError(message, source) {
@@ -110,6 +113,46 @@ function step(id, state, glyph, text) {
   elem.querySelector("i").innerHTML = icon(state === "done" ? "check" : glyph);
   elem.querySelector("p").textContent = text;
 }
+// The dashboard iframe is recreated on sidebar entry. No session data needs to persist.
+function renderConnection(s, signed, linked, loginHint, botLabel) {
+  const el = $("connection"), button = $("linkBot");
+  el.hidden = !managed();
+  if (el.hidden) return;
+  const waiting = waitingForBot();
+  const ready = signed && s.can_link && !linked;
+  const target = s.port ? "本机 OneBot v11 · 端口 " + s.port : "本机 OneBot v11";
+  let state, title, hint, label = "一键连接机器人";
+  if (linked) {
+    state = "connected";
+    label = "机器人已连接";
+    title = "AstrBot 已接通";
+    hint = target + " · 双向通信正常";
+  } else if (!signed) {
+    state = "login";
+    title = s.qq === "signed_out" ? "先登录 QQ，再一键连接" : loginHint;
+    hint = s.bot === "ready" && s.qq !== "disconnected"
+      ? "登录后点此连接 AstrBot，免填地址、端口和令牌。" : botLabel;
+  } else if (linking || waiting) {
+    state = "waiting";
+    label = linking ? "正在配置连接" : "等待连接完成";
+    title = target;
+    hint = linking ? "正在为当前 QQ 配置 NapCat。" : "已提交配置，正在检查双向连接，请稍候。";
+  } else if (!ready) {
+    state = "blocked";
+    title = "QQ 已登录 · 暂时无法连接";
+    hint = botLabel;
+  } else {
+    state = "ready";
+    title = linkDeadline ? "尚未连通，请检查机器人后重试" : "QQ 已登录 · " + target;
+    hint = "点击后自动填写地址和令牌，AstrBot 将接收并处理当前 QQ 的消息。";
+  }
+  el.dataset.state = state;
+  button.disabled = state !== "ready" || !!active();
+  button.querySelector("span").textContent = label;
+  button.querySelector("use").setAttribute("href", linked ? "#check" : "#link");
+  $("liveState").textContent = title;
+  $("linkHint").textContent = hint;
+}
 function render() {
   const s = statusData;
   const locked = !!active();
@@ -118,17 +161,27 @@ function render() {
   $("mainAction").disabled = true;
   if (!s) return;
   const on = managed(), signed = on && s.qq === "signed_in", linked = signed && s.bot === "connected";
-  const canLink = signed && s.can_link;
+  const inConsole = on && view === "console";
+  $("checking").hidden = true;
+  $("console").hidden = !inConsole;
+  $("home").hidden = inConsole;
+  $("rescan").hidden = inConsole;
+  $("reloadFrame").hidden = !inConsole;
+  $("reloadFrame").disabled = frameLoading;
+  $("promise").hidden = on || s.external || !!busyPhases.includes(s.job?.phase);
   const job = s.job || {}, item = choice(selected);
   const switching = !!(s.installed && !on && choosingVersion && item);
   const loginHint = {
     scanned:"已扫码，请在手机上确认", initializing:"已确认，等待 QQ 登录完成",
-    disconnected:"QQ 已掉线，请在控制台重新登录", unknown:"请在控制台确认登录状态"
+    disconnected:"QQ 暂时离线", unknown:"请在控制台确认登录状态"
   }[s.qq] || "请使用手机 QQ 扫码";
-  const botLabel = {
-    none:"请在 AstrBot「机器人」启用 OneBot v11", adapter:"旧扫码适配器正在使用",
-    multiple:"检测到多个机器人，请先确认目标",ready:"已监听 " + (s.port || "") + " · 等待连接",
-    connected:"已收到双向连接",unavailable:"请检查 OneBot 运行状态"
+  // A socket can outlive a brief QQ disconnect. Its owner is unknown until QQ returns.
+  const botLabel = on && s.qq === "disconnected"
+    ? "请稍候。若未恢复，请在控制台检查 QQ 登录状态，无需重新配置机器人。"
+    : on && !signed && s.bot === "unavailable" ? "QQ 登录后将自动检查机器人连接。" : {
+    none:"请在 AstrBot 的「机器人」中创建并启用一个 OneBot v11。", adapter:"请先停用旧扫码适配器，再启用 OneBot v11。",
+    multiple:"检测到多个机器人，请只启用一个目标 OneBot v11。",ready:"OneBot v11 · 已监听 " + (s.port || ""),
+    connected:"已建立双向连接",unavailable:"请检查 OneBot 是否在本机运行，以及连接是否已被占用。"
   }[s.bot] || "等待连接";
   step("installed", on ? "done" : "now", "box", on ? "本机服务已就绪" : s.external ? "检测到其他实例" : s.installed ? "已安装，等待启动" : "等待安装");
   step("signed", signed ? "done" : on ? "now" : "", "qr", signed ? "已登录" : on ? loginHint : "启动后扫码登录");
@@ -136,10 +189,8 @@ function render() {
   $("summary").textContent = linked ? "在线" : on ? "运行中" : s.external ? "端口占用" : s.installed ? "待启动" : "未运行";
   $("summary").classList.toggle("on", on);
   $("consoleToggle").hidden = !on;
-  $("consoleToggle").querySelector("span").textContent = $("console").hidden ? "控制台" : "返回猫窝";
-  $("linkBot").hidden = !canLink;
-  $("linkBot").disabled = locked || !canLink;
-  $("liveState").textContent = linked ? "已连接 AstrBot" : signed ? botLabel : loginHint;
+  $("consoleToggle").querySelector("span").textContent = inConsole ? "猫窝首页" : "控制台";
+  renderConnection(s, signed, linked, loginHint, botLabel);
   $("foot").textContent = on ? botLabel : catalog?.windows ? "Windows · 本机运行" : "本机运行";
   $("import").hidden = !!(on || locked || s.external || catalog?.windows === false);
   $("backVersion").hidden = !switching || locked || !!s.external;
@@ -160,12 +211,11 @@ function render() {
       uploading ? "安装完成前请保持此页打开" : "完成后不会自动启动";
     [button,glyph] = ["处理中","refresh"];
   } else if (on) {
-    [badge,title,subtitle] = ["运行中",linked ? "猫窝已连接" : signed ? "QQ 已登录" : "NapCat 已启动",
-      linked ? "可以在控制台查看运行状态和日志。" : canLink ? "使用已有的 OneBot 机器人，无需再填地址或令牌。" :
-      signed ? botLabel : loginHint + "。"];
-    [button,glyph,action] = canLink ? ["连接 OneBot","link",connect] : [signed ? "打开控制台" : "进入控制台","desktop",openConsole];
+    [badge,title,subtitle] = ["运行中", "NapCat 已启动", signed
+      ? "在控制台管理 QQ、查看运行状态和日志。" : loginHint + "。"];
+    [button,glyph,action] = ["进入 NapCat 控制台","desktop",openConsole];
   } else if (s.installed && !switching) {
-    [badge,title,subtitle] = ["已安装","NapCat 准备好了","启动后在这里用手机 QQ 扫码，再连接 AstrBot。"];
+    [badge,title,subtitle] = ["已安装","NapCat 准备好了","启动后用手机 QQ 扫码，即可连接 AstrBot。"];
     [button,glyph,action] = [s.starting ? "正在启动" : "启动并扫码","play",start];
   } else if (catalog?.windows === false) {
     [badge,title,subtitle,button,glyph] = ["暂不支持","需要 Windows x64","请在运行 AstrBot 的 Windows x64 电脑上安装。","无法安装","desktop"];
@@ -194,6 +244,9 @@ function render() {
   $("mainAction").querySelector("use").setAttribute("href","#" + glyph);
   $("mainAction").disabled = !action || locked || (scanning && !s.external && !on && (!s.installed || switching));
   $("mainAction").onclick = action || null;
+  const highlightLink = on && !linked && signed && s.can_link;
+  $("mainAction").classList.toggle("outline", !!highlightLink);
+  $("mainAction").classList.toggle("primary", !highlightLink);
   for (const row of $("choices").querySelectorAll(".row")) {
     const opt = choice(row.dataset.source), pick = row.querySelector("button");
     const picked = !!(opt && !on && !s.external && (!s.installed || switching) && selected === opt.source);
@@ -211,6 +264,7 @@ function render() {
 async function scan(clear=false) {
   if(scanning) return;
   scanning = true;
+  catalogChecked = true;
   if (clear) error("");
   $("rescan").querySelector("span").textContent = "检查中";
   render();
@@ -242,14 +296,25 @@ function poll() {
         }
         lastPhase = phase;
       }
-      if (s.external) opening = false;
-      if(!managed() && !$("console").hidden) closeConsole();
-      if(opening && managed()){opening=false;openConsole();}
+      if (!managed() || s.qq !== "signed_in" || s.bot === "connected") linkDeadline = 0;
+      if (!managed() && view === "console") {
+        leaveConsole();
+        view = "auto";
+      }
+      if (managed() && view === "auto") openConsole();
+      // Catalog requests are for the installer. Never wait on GitHub to use a running console.
+      if (view !== "console" && !catalog && !scanning && !catalogChecked) scan();
       render();
-    } catch(e) {error(e.message);}
+    } catch(e) {
+      if (!statusData) $("checking").textContent = "未取得运行状态，正在重试…";
+      error(e.message);
+    }
     finally {
       currentPoll = null;
-      timer = setTimeout(poll, uploading || busyPhases.includes(statusData?.job?.phase) ? 750 : statusData?.online ? 4600 : 8000);
+      const interval = uploading || busyPhases.includes(statusData?.job?.phase) ? 750 :
+        waitingForBot() ? 1000 : managed() && statusData.qq !== "signed_in" ? 1800 :
+        statusData?.online ? 4600 : 8000;
+      timer = setTimeout(poll, interval);
     }
   })();
   return currentPoll;
@@ -340,33 +405,61 @@ function start(){
   if (statusData?.external || !statusData?.installed || managed()) return;
   perform(async () => {
     await api("start",{},30000);
-    opening=true;
+    view = "auto";
   });
 }
-async function connect() {
-  if(!managed() || !statusData.can_link) return;
-  if(!await confirmAction("连接已有 OneBot","把当前本机机器人加入 NapCat 的反向 WebSocket 连接。连接后 AstrBot 可以接收和处理 QQ 消息。","确认连接")) return;
-  if(!managed() || !statusData.can_link) return;
+function connect() {
+  if (!managed() || statusData.qq !== "signed_in" || !statusData.can_link ||
+      active() || linking || waitingForBot()) return;
   perform(async () => {
-    const r = await api("connect",{},35000);
-    toast(r.changed ? "连接设置已写入，正在等待握手。" : "设置已匹配，正在等待握手。");
+    linking = true;
+    linkDeadline = 0;
+    render();
+    try {
+      await api("connect",{},35000);
+      linkDeadline = Date.now() + 20000;
+    } finally {
+      linking = false;
+    }
   });
 }
+
+// Only use a fresh, one-time ticket on entry or manual refresh. A late response
+// must not navigate away from Home or resurrect a closed instance.
 async function openConsole() {
-  if (!managed()) return;
+  if (!managed() || frameLoading) return;
+  const current = ++frameRequest;
+  frameLoading = true;
+  view = "console";
+  render();
   try {
     const ticket = await api("session_ticket",{});
-    if (!managed()) return;
+    if (current !== frameRequest || !managed()) return;
     $("ncFrame").src = base + "/_ncpanel/enter?embed=1&ticket=" + encodeURIComponent(ticket.ticket);
-    $("home").hidden=true;$("console").hidden=false;render();
-  } catch(e){error(e.message);}
+  } catch(e) {
+    if (current !== frameRequest) return;
+    showHome();
+    error(e.message);
+  } finally {
+    if (current === frameRequest) {frameLoading = false;render();}
+  }
 }
-function closeConsole(){$("console").hidden=true;$("home").hidden=false;$("ncFrame").src="about:blank";render();}
-$("consoleToggle").onclick=()=>$("console").hidden ? openConsole() : closeConsole();
+function leaveConsole() {
+  ++frameRequest;
+  frameLoading = false;
+  $("ncFrame").src="about:blank";
+}
+function showHome() {
+  leaveConsole();
+  view="home";
+  render();
+  if (!catalog && !scanning) scan();
+}
+$("consoleToggle").onclick=()=>view === "console" ? showHome() : openConsole();
 $("reloadFrame").onclick=openConsole;
 $("dismiss").onclick=()=>error("");
 $("import").onclick=()=>{if(canInstall()) $("files").click();};
 $("backVersion").onclick=()=>{choosingVersion=false;render();};
 $("linkBot").onclick=connect;
 $("rescan").onclick=()=>{poll();scan(true);};
-poll(); scan();
+poll();

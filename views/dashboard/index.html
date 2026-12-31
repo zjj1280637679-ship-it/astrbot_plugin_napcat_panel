@@ -32,17 +32,29 @@
   </div>
   <div class="tools">
    <button id="consoleToggle" class="light" hidden><svg><use href="#desktop"/></svg><span>控制台</span></button>
+   <button class="light" id="reloadFrame" hidden><svg><use href="#refresh"/></svg><span>刷新控制台</span></button>
    <button id="rescan" class="light"><svg><use href="#refresh"/></svg><span>检查更新</span></button>
   </div>
  </header>
  <div id="alert" hidden role="alert"><span></span><button class="bare" id="dismiss" aria-label="关闭"><svg><use href="#close"/></svg></button></div>
- <main id="home">
+ <p id="checking" role="status">正在检查本机 NapCat…</p>
+ <section id="connection" aria-label="连接 AstrBot 机器人" hidden>
+  <button id="linkBot" class="primary" aria-describedby="linkHint" disabled>
+   <svg aria-hidden="true"><use href="#link"/></svg><span>一键连接机器人</span>
+  </button>
+  <div class="connectionText" aria-live="polite" aria-atomic="true">
+   <h3 id="liveState">等待 QQ 登录</h3>
+   <p id="linkHint">登录 QQ 后，点击按钮自动填写地址和令牌。</p>
+  </div>
+ </section>
+ <main id="home" hidden>
   <section class="hero">
    <div class="art"><img src="./nap.svg" alt="" draggable="false"></div>
    <div class="intro">
     <div class="kicker"><span id="badge">检查中</span><span id="version"></span></div>
     <h2 id="heading">准备你的猫窝</h2>
     <p id="subtitle">正在检查运行状态和可用版本…</p>
+    <div id="promise"><svg aria-hidden="true"><use href="#link"/></svg><span>一键连接机器人</span>免填地址和令牌</div>
     <div id="progress" hidden><progress max="100"></progress><small></small></div>
     <div class="actions">
      <button class="primary" id="mainAction" disabled><svg><use href="#box"/></svg><span>正在检查</span></button>
@@ -62,16 +74,15 @@
     <ol>
      <li id="installed"><i></i><div><h4>NapCat</h4><p>检查本机程序</p></div></li>
      <li id="signed"><i></i><div><h4>QQ 登录</h4><p>等待启动</p></div></li>
-     <li id="linked"><i></i><div><h4>OneBot v11</h4><p>检查本机连接</p></div></li>
+     <li id="linked"><i></i><div><h4>连接机器人</h4><p>检查本机连接</p></div></li>
     </ol>
    </section>
   </div>
  </main>
  <section id="console" hidden>
-  <div class="consoleBar"><span id="liveState"></span><button class="primary slim" id="linkBot" hidden>连接 OneBot</button><button class="bare" id="reloadFrame"><svg><use href="#refresh"/></svg>刷新控制台</button></div>
   <iframe id="ncFrame" title="NapCat 控制台" referrerpolicy="no-referrer"></iframe>
  </section>
- <footer><span>NapCat 猫窝 · 2.2.1</span><span id="foot">本机运行</span></footer>
+ <footer><span>NapCat 猫窝 · 2.2.2</span><span id="foot">本机运行</span></footer>
 </div>
 <dialog id="dialog" aria-labelledby="dialogHeading" aria-describedby="dialogBody">
  <form method="dialog">
