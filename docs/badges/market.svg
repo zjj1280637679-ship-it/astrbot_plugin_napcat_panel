@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="139" height="24" viewBox="0 0 150 26" role="img" aria-labelledby="title">
+  <title id="title">在 AstrBot 插件市场查看 NapCat 猫窝</title>
+  <rect width="150" height="26" rx="7" fill="#9b3453"/>
+  <path fill="#47273e" d="M7 0H66V26H7A7 7 0 0 1 0 19V7A7 7 0 0 1 7 0Z"/>
+  <g fill="white" font-family="Verdana,Arial,'Microsoft YaHei','PingFang SC',sans-serif" text-anchor="middle" font-size="12" font-weight="bold">
+    <text x="33" y="17.3">AstrBot</text>
+    <text x="100" y="17.2">插件市场</text>
+  </g>
+  <path d="M131 17L139 9M132 9H139V16" fill="none" stroke="white" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

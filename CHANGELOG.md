@@ -11,4 +11,4 @@
 
 默认在本机归档群消息，四类附件都开启自动缓存。私聊归档和子代理取件默认关闭。只想接入 QQ，可以在「消息与附件」里关闭默认群归档。
 
-[安装与连接](README.md#第一次连接) · [试用档案工具](docs/attachments.md) · [查看代码提交](https://github.com/zjj1280637679-ship-it/astrbot_plugin_napcat_panel/commits/main/)
+[插件市场](https://cloud.astrbot.app/plugin/zjj1280637679-ship-it/astrbot_plugin_napcat_panel) · [安装与连接](README.md#从插件市场安装) · [试用档案工具](docs/attachments.md) · [查看代码提交](https://github.com/zjj1280637679-ship-it/astrbot_plugin_napcat_panel/commits/main/)
