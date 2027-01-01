@@ -1,6 +1,6 @@
 name: astrbot_plugin_napcat_panel
 display_name: "NapCat 猫窝"
-desc: "在侧栏下载 NapCat 和 QQ，扫码后点「一键连接机器人」。上周群里那段视频翻不到了？让 AI 帮你查查本群档案和 QQ 群历史。"
+desc: "在 AstrBot 侧栏安装 NapCat 和 QQ，扫码后点「一键连接机器人」。还可以让机器人在本群找消息、查附件、收藏原件。"
 version: "3.0.1"
 author: zjj1280637679-ship-it
 repo: https://github.com/zjj1280637679-ship-it/astrbot_plugin_napcat_panel
@@ -16,4 +16,4 @@ views:
   - name: dashboard
     target: plugin_page
     title: "NapCat 猫窝"
-    description: "扫码后点「一键连接机器人」，地址和令牌由猫窝来填。打开「消息与附件」，看看收件进度，选好哪些附件要自动缓存。"
+    description: "在这里安装 NapCat、扫码登录 QQ，一键连接机器人。打开「消息与附件」就能查看收件进度、选择要缓存的文件类型。"

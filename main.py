@@ -200,7 +200,7 @@ def _hidden_popen(cmd: list[str], cwd: str, env: dict[str, str] | None = None) -
 @register(
     "astrbot_plugin_napcat_panel",
     "zjj1280637679-ship-it",
-    "在侧栏下载 NapCat 和 QQ，扫码后点「一键连接机器人」。上周群里那段视频翻不到了？让 AI 帮你查查本群档案和 QQ 群历史。",
+    "在 AstrBot 侧栏安装 NapCat 和 QQ，扫码后点「一键连接机器人」。还可以让机器人在本群找消息、查附件、收藏原件。",
     "3.0.1",
 )
 class NapCatPanelPlugin(Star):
