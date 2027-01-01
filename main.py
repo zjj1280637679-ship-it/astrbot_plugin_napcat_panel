@@ -201,7 +201,7 @@ def _hidden_popen(cmd: list[str], cwd: str, env: dict[str, str] | None = None) -
     "astrbot_plugin_napcat_panel",
     "zjj1280637679-ship-it",
     "在 AstrBot 侧栏装好 NapCat 和 QQ，扫码后点「一键连接机器人」，免填地址和令牌。还可以按群查消息、找附件、收藏原件。支持 Windows x64。",
-    "3.0.1",
+    "3.5.0",
 )
 class NapCatPanelPlugin(Star):
     def __init__(self, context: Context) -> None:
@@ -792,6 +792,11 @@ class NapCatPanelPlugin(Star):
     async def on_request(self, event: AstrMessageEvent, req: ProviderRequest):
         if self.archive_engine is not None:
             await self.archive_engine.on_request(event, req)
+
+    @filter.on_agent_begin()
+    async def archive_delegation(self, event, run_context):
+        if self.archive_engine is not None:
+            self.archive_engine.bind_delegation(event, run_context)
 
     @filter.on_agent_done()
     async def finish_exports(self, event, run_context, response):

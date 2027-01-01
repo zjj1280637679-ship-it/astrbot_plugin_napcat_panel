@@ -1,4 +1,4 @@
-# 猫窝 3.0.1 的运行方式
+# 猫窝 3.5.0 的运行方式
 
 [回到安装说明](README.md) · [档案工具](#消息与附件工具) · [数据目录](#数据目录) · [卸载与数据](#卸载时哪些东西会一起删除) · [运行测试](#怎样复验)
 
@@ -27,17 +27,65 @@ QQ 登录成功、连接配置写完、机器人连通是三个时刻。**以绿
 
 ## 消息与附件工具
 
-[档案工具](archive/tools.py)把消息号和附件号分开。以 `m_` 开头的是档案里的消息号，以 `a_` 开头的是附件号。后者可用于取件，不能凭号码跨群访问。
+[档案工具](archive/tools.py)共用一个[寻址入口](archive/refs.py)。地址按本次 QQ 事件解析，群号、用户消息、路径和实际附件号不会写进工具说明或人格提示词。主模型自己选择操作顺序。
+
+- `current` 指本次消息，`reply` 指本次 QQ 原生引用，`qq:12345` 指本会话的 QQ 消息号。档案中的 `m_…` 是消息号，`a_…` 直接指向一份附件。
+- 消息后可加 `.image[2]`、`.video[1]`、`.record[1]`、`.file[1]` 或 `.attachment[1]`。从 1 起算，最后一种按全部附件的顺序选取。单个附件号无需加后缀。遇到可见的缺号或多件歧义，工具会返回可用编号。
+- 例如 `read_qq_message_or_attachment(action="preview", id="reply.image[2]")` 直接查看引用的第二张图片。要在下一轮引用同一份原件，可以保留返回的 `a_…`。号只在原会话有效，记录被删除后失效。
 
 | 要做的事 | 可用的工具和条件 |
 | --- | --- |
-| 查本群已经收录的内容 | `archive_search` 查文字、文件名或标注。用 `around` 展开相邻消息。 |
-| 本机没收到过那段聊天 | 群历史扩展可用时，`archive_roam` 可按月查看有记录的日期，再按北京时间逐日检索。结果标有 `partial` 时，覆盖范围有限。 |
-| 确认是哪条消息 | `archive_read` 可按档案号查看详情、回查 QQ 消息或分页补录历史，也能预览图片和 UTF-8 文本。 |
-| 留下原件或标注 | `archive_manage` 可收藏、写标注或新建文本。永久删除记录需要管理员权限。 |
-| 发回本群或交给其他工具 | `archive_deliver` 一次接收 1 至 8 个附件号。只有当前请求启用了 `send_message_to_user`，才提供发回当前 QQ 会话的选项。导出的工具副本只在当前事件内有效。 |
+| 查本群已经收录的内容 | `search_qq_chat_history` 默认只查本地文字、附件名和标注。`around` 展开已收录消息同一天前后的记录，`kind` 只筛附近消息，保留定位点和相对秒数。`keyword` 和 `kind` 一起用则筛同一条消息。 |
+| 本机没收到过那段聊天 | 群历史扩展可用时，`search_qq_chat_history` 的 `source=calendar` 按月看日期，`qq` 可查一天或一段日期，`auto` 在给出完整时段或定位点且本地结果不足时再补查。续页用 `next_before`。`partial=true` 表示覆盖有限。 |
+| 确认是哪条消息 | `read_qq_message_or_attachment` 可按档案号查看详情、回查 QQ 消息或分页补录历史，也能预览图片和 UTF-8 文本。 |
+| 留下原件或标注 | `manage_qq_archive` 可收藏、写标注或新建文本。永久删除记录需要管理员权限。 |
+| 发回本群或交给其他工具 | `send_or_export_qq_attachments` 一次接收 1 至 8 个明确指向单件的地址。只有当前请求启用了 `send_message_to_user`，才提供发回当前 QQ 会话的选项。导出的工具副本只在当前事件内有效。 |
 
-有索引只说明找到了记录。猫窝会先查已保存的原件，必要时再向 QQ 取件。服务端不可用、原件过期或校验没通过时，可能只有消息记录。下载失败本身不足以判定过期。
+搜索不下载原件。`indexed` 表示仅有索引，`cached` 表示有自动缓存，`pinned` 表示已收藏。猫窝会先查已保存的原件，必要时再向 QQ 取件。服务端不可用、原件过期或校验没通过时，可能只有消息记录。下载失败本身不足以判定过期。
+
+对主模型只展示当前权限下可用的工具。旧版的 `archive_search` 单独授权为本地查询，`archive_roam` 单独授权为 QQ 历史，两者同时启用才展示合并能力。群号由当前事件确定，模型无法通过参数更换房间。
+
+### 机器人什么时候加入了这个群？
+
+在允许查 QQ 的群里，主模型可以按需调用 `search_qq_chat_history(source="qq", view="account")`，只查当前机器人在本群的入群时间。结果中的 `joined_at` 和 `joined_on` 分别表示时间和日期，按北京时间解读。查到本账号的成员资料却没有有效时间时，两项都为 `null`，`issues` 包含 `join_time_unknown`。这个查询不带日期或消息筛选条件，也不会把入群日当作历史检索的起点。
+
+### 怎么读检索和发送结果？
+
+| 返回内容 | 可以判断什么 |
+| --- | --- |
+| `state.result`、`state.scope` | 本次检索的结果与适用范围。`state.history_start` 保留为 `unknown`，即使本页已经翻完，也不能由此确定群历史的起点。 |
+| `range`、`progress`、`qq_source` | 按查询类型提供日期范围、检索进度和 QQ 实际返回的来源。请求查 QQ 不保证拿到漫游记录。 |
+| `state.continuation`、`issues` | `more` 表示可续查，`end_of_query` 表示本次查询翻完，`unknown` 表示还不能确认。`issues` 按需给出已知原因。 |
+
+消息列表为空时，`pending` 表示还可续查，`inconclusive` 表示覆盖有限，`no_match` 表示在本次范围内没有匹配项。
+
+档案工具执行失败时向 AstrBot 返回 `CallToolResult(isError=True)`，文本中的 JSON 提供 `code` 和 `message`。查询成功但没有匹配记录与执行失败分开表达。发送附件时，提交前失败和已尝试发送但结果未知也分开反馈，后者应先核对当前会话的收件情况。
+
+### 怎样按时间检索
+
+例如 `search_qq_chat_history(source="local", sender="小橘主人", kind="image", date_from="2026-12-01", date_to="2026-12-31", order="asc", limit=1, fields=["time","attachments"])` 会查本会话在这段时间内最早的一条匹配图片记录，只返回消息号、时间和附件索引。不下载图片。
+
+- `date` 选单日，`date_from` 和 `date_to` 选时间段，首尾两天都算。可与 `start`、`end` 的 Unix 秒取交集。QQ 需要两端都有界。本地可以只填一端。单独查看 `around` 时按同一自然日展开。
+- `order` 的 `asc` 最早在前，`desc` 最新在前。常规查询默认倒序，附近默认正序。同秒时按照可用的群序号或本地收录顺序排序。
+- `sender` 在本地支持 QQ 号和昵称，查 QQ 历史用 QQ 号。`keyword`、`sender`、`kind` 可组合。QQ 的可搜文字和媒体类别取决于客户端，语音筛选和档案标注只在本地可用。
+- 默认一页 8 条，上限 60 条。`fields` 可选时间、发言人、正文节选、标注、附件等，消息号始终可用。省略或传空数组返回摘要。工具说明不随具体群、日期或检索结果改变。
+- 翻页不改变日期范围。`order="asc"` 续页向更晚的记录移动，`order="desc"` 续页向更早的记录移动。要查所选时段以外的消息，修改起止条件，并去掉 `before`。正序下某天尚未翻到最早端时，回执会标记查询待续。
+- 续页时沿用时段、来源、排序和筛选条件，把 `next_before` 原样传给 `before`。本地以末条消息号续页。QQ 游标绑定本会话和查询条件，保留 10 分钟。实例最多保留 32 个，重载后失效。游标不保留聊天正文和附件内容。
+- 每次范围查询最多访问 4 次 QQ 原生接口。单日正序查询需要先取完这一天可以翻到的倒序页，因此可能收到空结果和续页标记。遇到单日 4,096 条候选上限时可加筛选或缩小时段。返回 `partial` 或缺少游标均不能证明完整历史。
+
+### 统计和跳页有哪些边界？
+
+`search_qq_chat_history` 沿用检索参数。下列两个请求可以独立使用，`limit` 表示每页消息数。
+
+```python
+search_qq_chat_history(view="overview", sender="小橘主人", kind="video", order="asc", limit=10)
+search_qq_chat_history(page=3, sender="小橘主人", kind="video", order="asc", limit=10, fields=["time", "attachments"])
+```
+
+- 默认查询本会话的本地档案。`view="overview"` 只统计，不展开正文或附件。指定 `page` 时一并返回统计和选中页。页码从 1 开始，越界时消息列表为空，不会改取最后一页。没有匹配记录时，总数和页数都是 0，首末时间为空。
+- `total` 和 `total_pages` 统计筛选后的消息，`earliest` 和 `latest` 为北京时间。`page_jump` 表示可否直接按页定位。每次取页和统计共用一次数据库快照。跨请求不锁定结果，有新增或删除时，页数和位置可能变化。已知上一页末条消息时仍可用游标续查。
+- `source="qq"` 的概览需要给出月份（`month`）、单日或完整区间，最多跨 4 个自然月。只读日历，不拉消息。全群可见活动日期单列在 `calendar` 下，`first_known` 和 `last_known` 表示已知的首末日期。日历不全时 `active_days` 为 `null`，`partial_months` 列出未确认的月份。即使全群日历完整，匹配消息的条数、页数和首末时间仍是 `null`。QQ 不支持页码直跳，可选日期、排序方向或已有游标。
+- 顶层 `partial` 标明可见范围有限。本地统计只对已收录的消息精确。概览、跳页、按游标续查、附近查询和月历各自独立。混合来源 `auto` 不做统计或跳页。若模型自动补上默认值 `page=1`，仅本地按页取消息时会返回第一页和统计。概览、游标、附近消息和其他来源把它视为未指定页码。
 
 ### 谁能拿到附件？
 
@@ -53,7 +101,9 @@ QQ 登录成功、连接配置写完、机器人连通是三个时刻。**以绿
 
 发送 `/档案库 状态` 可查看本会话设置。如果显示已授权但取件工具未启用，还需检查 AstrBot 原生子代理和工具开关。
 
-授权后，主模型可通过 AstrBot 的 `spawn_agent` 选择已配置的子代理，把任务和附件号交给它。子代理用 `archive_fetch` 只读取件，调用时检查父会话和当前事件，读取前后复查权限。所选模型服务商可能收到问题和完整原件。请在开启前向群成员说明用途。
+默认继承工具时，猫窝在 AstrBot 创建子代理可用工具集后把已授权的取件工具留给子代理，移除仅主对话能用的操作。自定义子代理的显式工具授权沿用 AstrBot 的原生规则。
+
+授权后，主模型可通过 AstrBot 的 `spawn_agent` 选择已配置的子代理，把任务和附件号交给它。子代理用 `fetch_qq_attachment_original` 只读取件，调用时检查父会话和当前事件，读取前后复查权限。所选模型服务商可能收到问题和完整原件。请在开启前向群成员说明用途。
 
 [媒体适配层](archive/media_adapter.py)可把受支持的原件随请求交给 AstrBot 原生 Google GenAI 提供商。其他提供商可使用通用工具结果或文件交付，具体取决于模型和工具能力。收到临时文件路径只表示文件已交付给工具，不能据此认定模型读过视频。
 
@@ -140,6 +190,8 @@ AstrBot 4.30.5 在卸载、更新和重载时都调用 `terminate`。猫窝会�
 ```powershell
 python -I -B -X utf8 tests/panel_verify.py "<AstrBot根目录>"
 python -I -B -X utf8 tests/archive_pair.py "<AstrBot根目录>" --long
+python -I -B -X utf8 tests/archive_refs.py "<AstrBot根目录>"
+python -I -B -X utf8 tests/archive_query.py "<AstrBot根目录>"
 node --test history/cache-recovery.test.mjs history/index.test.mjs history/origin.test.mjs history/native-video.test.mjs
 node --test tests/connection-ui.cjs tests/archive.test.mjs
 ```

@@ -14,6 +14,8 @@ import aiohttp
 from yarl import URL
 import filetype
 
+from .faults import Fault, LookupFault
+
 
 class _Room(NamedTuple):
     platform: str
@@ -25,7 +27,7 @@ class _Room(NamedTuple):
 def _id(value, *, message=False):
     value = str(value)
     if not re.fullmatch(r"-?[1-9][0-9]{0,18}" if message else r"[1-9][0-9]{0,18}", value):
-        raise ValueError("无效的 QQ 编号")
+        raise Fault("invalid_qq_id", "无效的 QQ 编号。")
     return value
 
 
@@ -136,7 +138,7 @@ def _parts(chain, depth=0):
 def _parse(raw):
     text, files, reply = [], [], ""
     if not isinstance(raw.get("message"), list):
-        raise ValueError("需要 OneBot 消息段数组")
+        raise Fault("onebot_invalid_message", "OneBot 未返回可解析的消息段数组。")
     for kind, data, forwarded in _parts(raw["message"]):
         if kind in ("text", "markdown"):
             content = data.get("text") or data.get("content")
@@ -153,7 +155,7 @@ def _parse(raw):
     try:
         ts = int(raw.get("time") or 0)
     except (ValueError, TypeError, OverflowError):
-        raise ValueError("QQ 消息时间无效") from None
+        raise Fault("onebot_invalid_timestamp", "QQ 消息时间无效。") from None
     msg = {
         "mid": str(raw["message_id"]),
         "ts": ts // 1000 if ts >= 10**12 else ts,
@@ -187,15 +189,46 @@ def messages(event) -> list[dict]:
     return [*result, current]
 
 
+def _unverified():
+    # Missing and out-of-room message IDs must have the same public outcome.
+    return LookupFault("message_unverified", "QQ 未能核实本会话的这条消息，请核对消息号或稍后重试。")
+
+
 async def _call(event, room, action, **kwargs):
     try:
         result = await asyncio.wait_for(
             event.bot.call_action(action=action, self_id=int(room.bot), **kwargs), 30,
         )
-    except Exception:
-        raise LookupError("QQ 接口暂不可用或消息已失效") from None
+    except asyncio.TimeoutError:
+        raise LookupFault("onebot_timeout", "等待 OneBot 接口响应超时，未确认查询结果。") from None
+    except ConnectionError:
+        raise LookupFault("onebot_disconnected", "OneBot 连接失败，未确认查询结果。") from None
+    except Exception as exc:
+        # The installed adapter wraps WebSocket timeouts in NetworkError.
+        # Never forward its raw result: it may contain message text or URLs.
+        try:
+            from aiocqhttp import exceptions as ob
+        except ImportError:
+            ob = None
+        if ob and isinstance(exc, ob.NetworkError):
+            if isinstance(exc.__cause__ or exc.__context__, asyncio.TimeoutError):
+                raise LookupFault("onebot_timeout", "等待 OneBot 接口响应超时，未确认查询结果。") from None
+            raise LookupFault("onebot_network_error", "OneBot 网络请求失败，未确认查询结果。") from None
+        if ob and isinstance(exc, ob.ApiNotAvailable):
+            raise LookupFault("onebot_unavailable", "当前机器人没有可用的 OneBot 接口。") from None
+        if action == "get_msg":
+            raise _unverified() from None
+        if ob and isinstance(exc, ob.ActionFailed):
+            code = exc.result.get("retcode") if isinstance(exc.result, dict) else None
+            detail = f"（返回码 {code}）" if type(code) is int and abs(code) < 10**10 else ""
+            raise LookupFault("onebot_action_failed", f"OneBot 已收到请求，执行失败{detail}。") from None
+        if ob and isinstance(exc, ob.HttpFailed) and type(exc.status_code) is int and 100 <= exc.status_code <= 599:
+            raise LookupFault("onebot_http_error", f"OneBot 接口返回 HTTP {exc.status_code}。") from None
+        raise LookupFault("onebot_failed", "OneBot 接口调用失败，具体原因未知。") from None
     if not isinstance(result, dict):
-        raise LookupError("QQ 未返回有效数据")
+        if action == "get_msg":
+            raise _unverified()
+        raise LookupFault("onebot_invalid_reply", "OneBot 未返回有效的数据对象。")
     return result
 
 
@@ -205,14 +238,14 @@ async def _lookup(event, room, mid):
     try:
         return _verify(room, raw, mid)
     except ValueError:
-        raise LookupError("本会话无此消息") from None
+        raise _unverified() from None
 
 
 async def lookup(event, mid: str) -> dict:
     return _parse(await _lookup(event, _room(event), mid))[0]
 
 
-async def history(event, before: str = "", limit: int = 30) -> list[dict]:
+async def history(event, before: str = "", limit: int = 30, *, stats=None) -> list[dict]:
     room = _room(event)
     params = dict(message_seq=_id(before, message=True) if before else "0",
                   count=max(1, min(100, int(limit))), reverse_order=False,
@@ -221,14 +254,24 @@ async def history(event, before: str = "", limit: int = 30) -> list[dict]:
         result = await _call(event, room, "get_group_msg_history", group_id=room.peer, **params)
     else:
         result = await _call(event, room, "get_friend_msg_history", user_id=room.peer, **params)
+    rows = result.get("messages")
+    if not isinstance(rows, list):
+        raise LookupFault("onebot_invalid_reply", "OneBot 历史响应缺少有效消息列表，无法判断是否有记录。")
     found = []
-    for raw in result.get("messages") or []:
+    unverified = skipped_cursor = 0
+    for raw in rows:
         try:
             msg = _parse(_verify(room, raw))[0]
         except (ValueError, TypeError, OverflowError):
+            unverified += 1
             continue
-        if msg["mid"] != str(before):
+        if msg["mid"] == str(before):
+            skipped_cursor += 1
+        else:
             found.append(msg)
+    if stats is not None:
+        stats.update(received=len(rows), unverified=unverified, skipped_cursor=skipped_cursor,
+                     trimmed=max(0, len(found) - params["count"]))
     return found[-params["count"]:]
 
 
@@ -239,9 +282,9 @@ def _check_size(size, limit):
     try:
         size = int(size or 0)
     except (ValueError, TypeError, OverflowError):
-        raise ValueError("QQ 附件大小无效") from None
+        raise Fault("invalid_size", "QQ 附件大小无效。") from None
     if size > limit or limit <= 0:
-        raise ValueError(SIZE_LIMIT_ERROR)
+        raise Fault("too_large", SIZE_LIMIT_ERROR)
 
 
 def media_kind(info):
@@ -253,10 +296,10 @@ def media_kind(info):
 
 
 def validate_original(info, content, *, size=0, md5=""):
-    if (size and size != len(content)) or (
-        md5 and hashlib.md5(content, usedforsecurity=False).hexdigest() != md5
-    ):
-        raise ValueError("原件与 QQ 提供的字节数或摘要不符。")
+    if size and size != len(content):
+        raise Fault("size_mismatch", "原件字节数与 QQ 记录不符。")
+    if md5 and hashlib.md5(content, usedforsecurity=False).hexdigest() != md5:
+        raise Fault("checksum_mismatch", "原件摘要与 QQ 记录不符。")
     kind = media_kind(info)
     if kind in ("video", "image"):
         try:
@@ -264,20 +307,20 @@ def validate_original(info, content, *, size=0, md5=""):
         except (ValueError, IndexError):
             mime = None
         if mime and not mime.startswith(kind + "/"):
-            raise ValueError("附件内容与声明的媒体类型不符，不能用预览代替原件。")
+            raise Fault("media_mismatch", "附件内容与声明的媒体类型不符，不能用预览代替原件。")
     return content
 
 
 def _base64(value, limit):
     if len(value) > 4 * ((limit + 2) // 3):
-        raise ValueError(SIZE_LIMIT_ERROR)
+        raise Fault("too_large", SIZE_LIMIT_ERROR)
     try:
         content = base64.b64decode(value, validate=True)
     except ValueError:
-        raise LookupError("附件编码无效") from None
+        raise LookupFault("invalid_encoding", "附件编码无效。") from None
     _check_size(len(content), limit)
     if not content:
-        raise LookupError("附件为空")
+        raise LookupFault("empty_media", "附件内容为空。")
     return content
 
 
@@ -296,7 +339,7 @@ def _media_url(value):
             raise ValueError()
         return url.with_scheme("https").with_port(None)
     except (ValueError, TypeError, UnicodeError):
-        raise LookupError("不支持的 QQ 媒体来源") from None
+        raise LookupFault("unsupported_source", "QQ 媒体地址不在允许的来源范围内。") from None
 
 
 async def _download(value, limit):
@@ -309,11 +352,17 @@ async def _download(value, limit):
             for _ in range(3):
                 async with client.get(url, allow_redirects=False) as response:
                     if response.status in (301, 302, 303, 307, 308):
-                        url = _media_url(str(url.join(URL(response.headers["Location"], encoded=True))))
+                        try:
+                            url = _media_url(str(url.join(URL(response.headers["Location"], encoded=True))))
+                        except (KeyError, TypeError, ValueError):
+                            raise LookupFault("media_redirect", "QQ 媒体跳转地址无效。") from None
                         continue
-                    if (response.status != 200 or response.content_type == "text/html"
-                            or response.headers.get("Content-Encoding", "identity") != "identity"):
-                        break
+                    if response.status != 200:
+                        raise LookupFault("media_http_error", f"QQ 媒体接口返回 HTTP {response.status}，未取到原件。")
+                    if response.content_type == "text/html":
+                        raise LookupFault("media_html", "QQ 媒体接口返回了网页，未取到原件。")
+                    if response.headers.get("Content-Encoding", "identity") != "identity":
+                        raise LookupFault("media_encoding", "QQ 媒体响应使用了不支持的压缩编码。")
                     _check_size(response.content_length, limit)
                     data = bytearray()
                     async for chunk in response.content.iter_chunked(65536):
@@ -321,10 +370,12 @@ async def _download(value, limit):
                         data.extend(chunk)
                     if data:
                         return bytes(data)
-                    break
-    except (aiohttp.ClientError, OSError, KeyError, asyncio.TimeoutError):
-        pass
-    raise LookupError("QQ 媒体链接失效或无法下载")
+                    raise LookupFault("empty_media", "QQ 媒体响应内容为空。")
+    except asyncio.TimeoutError:
+        raise LookupFault("media_timeout", "下载 QQ 媒体超时，未确认原件是否可取。") from None
+    except (aiohttp.ClientError, OSError):
+        raise LookupFault("media_transfer_failed", "QQ 媒体传输失败，未取得完整原件。") from None
+    raise LookupFault("media_redirect", "QQ 媒体跳转次数超过上限。")
 
 
 def _local_bytes(path: Path, limit: int):
@@ -405,6 +456,7 @@ def _cached(value, bot, limit):
 
 async def _read(room, meta, data, forwarded, limit):
     _check_size(data.get("file_size"), limit)
+    failure = None
     for field in ("url", "file", "path"):
         value = data.get(field)
         if not isinstance(value, str) or not value:
@@ -416,9 +468,10 @@ async def _read(room, meta, data, forwarded, limit):
                 return await _download(value, limit)
             if not forwarded and field != "file" and Path(value).name == meta["name"]:
                 return await asyncio.to_thread(_cached, value, room.bot, limit)
-        except LookupError:
-            pass
-    raise LookupError("附件未提供有效原件")
+        except LookupError as exc:
+            if failure is None and isinstance(exc, LookupFault):
+                failure = exc
+    raise failure or LookupFault("original_unavailable", "当前消息未提供可用的原件地址或内容。")
 
 
 async def _resolve(event, room, meta, data, forwarded, limit):
@@ -444,9 +497,10 @@ async def _retrieve(event, room, meta, data, forwarded, limit):
             return local
     try:
         return await _read(room, meta, data, forwarded, limit)
-    except LookupError:
+    except LookupError as exc:
         if forwarded:
             raise
+        failure = exc
     fid = data.get("file_id")
     if (meta["kind"] == "file" and isinstance(fid, str)
             and re.fullmatch(r"/?[a-zA-Z0-9_.+=-]{1,512}", fid) and ".." not in fid):
@@ -454,7 +508,9 @@ async def _retrieve(event, room, meta, data, forwarded, limit):
             result = await _call(event, room, "get_group_file_url", group_id=room.peer, file_id=fid)
         else:
             result = await _call(event, room, "get_private_file_url", file_id=fid)
-        return await _download(result.get("url"), limit)
+        if not result.get("url"):
+            raise LookupFault("file_url_missing", "QQ 文件接口未返回下载地址。")
+        return await _download(result["url"], limit)
     # get_file can fall back to searching *all chats* by filename. Only accept
     # content-addressed QQ media whose returned bytes prove they match.
     handle = data.get("file")
@@ -473,21 +529,22 @@ async def _retrieve(event, room, meta, data, forwarded, limit):
             content = await _read(room, meta, {**result, "path": result.get("file")}, False, limit)
         if hashlib.md5(content, usedforsecurity=False).hexdigest() == handle[:32].lower():
             return content
-    raise LookupError("QQ 原件已失效或无法安全确认来源")
+        raise LookupFault("checksum_mismatch", "无法核实取回内容与当前消息的附件摘要一致。")
+    raise failure
 
 
 def _select(raw, info):
     msg, files = _parse(raw)
     index = info["index"]
     if type(index) is not int or not 0 <= index < len(files):
-        raise ValueError("附件序号不匹配")
+        raise Fault("attachment_index_mismatch", "QQ 原消息中找不到对应序号的附件。")
     meta, data, forwarded = files[index]
     if (meta["kind"] != info["kind"] or meta["name"] != info["name"]
             or (info.get("ts") and msg["ts"] and info["ts"] != msg["ts"])
             or (info.get("real_seq") and msg.get("real_seq") and
                 str(info["real_seq"]) != str(msg["real_seq"]))
             or (info.get("sender") and msg["sender"] != str(info["sender"]))):
-        raise ValueError("附件与原消息不匹配")
+        raise Fault("attachment_mismatch", "档案中的附件信息与 QQ 原消息不一致，无法核实原件。")
     return {**meta, "ts": msg["ts"]}, data, forwarded
 
 
@@ -530,9 +587,9 @@ async def avatar(event, user_id: str = "", max_bytes: int = 4 * 1024 * 1024) -> 
             member = await _call(event, room, "get_group_member_info", group_id=room.peer,
                                  user_id=user, no_cache=True)
             if str(member.get("group_id")) != room.peer or str(member.get("user_id")) != user:
-                raise ValueError("无法核实当前群成员")
+                raise Fault("member_unverified", "无法核实当前群成员。")
         elif user != room.peer:
-            raise ValueError("仅可查询当前私聊对方")
+            raise Fault("avatar_scope", "仅可查询当前私聊对方。")
         url = f"https://q1.qlogo.cn/g?b=qq&nk={user}&s=640"
     return await _download(url, max_bytes)
 
@@ -575,15 +632,19 @@ async def send(event, ctx, parts, names) -> str:
         if not prepare_tool_output(ctx.context, chain, target_umo=event.unified_msg_origin):
             return "附件已交给调用方处理，未直接发送到 QQ。"
     except Exception:
-        raise ValueError("当前会话无法提交附件，未发送到 QQ。") from None
+        raise Fault("delivery_prepare_failed", "附件准备失败，未发送到 QQ。") from None
     try:
         clients = getattr(bot, "_wsr_api_clients", None)
-        if (event.bot is not bot or not isinstance(event.message_obj.raw_message, Event)
-                or _room(event) != room
-                or (isinstance(clients, dict) and room.bot not in clients)):
+        if (ctx.context.event is not event or event.bot is not bot
+                or not isinstance(event.message_obj.raw_message, Event) or _room(event) != room):
             raise ValueError()
+    except Exception:
+        raise Fault("delivery_route_changed", "无法再次核实原 QQ 会话，未提交发送。") from None
+    if isinstance(clients, dict) and room.bot not in clients:
+        raise Fault("delivery_offline", "当前机器人没有可用的 OneBot 连接，未提交发送。")
+    try:
         await event.send(chain)
     except Exception:
         # The adapter can send files separately. Retrying could duplicate them.
-        raise ValueError("QQ 未确认全部附件已发送，请核对后再试。") from None
+        raise Fault("delivery_unconfirmed", "QQ 未确认全部附件已发送，可能已部分送达，请先核对。") from None
     return f"已向当前 QQ 会话提交 {len(components)} 个附件。"

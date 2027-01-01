@@ -9,6 +9,9 @@ from types import SimpleNamespace
 
 import filetype
 
+from .faults import Fault
+from .names import FETCH, OLD_FETCH
+
 # Keep the inline budget per request, not per tool call.
 _LIMIT = 64 * 1024 * 1024
 _MIME = {
@@ -47,7 +50,7 @@ def _live(ctx, provider):
 
 
 def _receipt(response):
-    if not response or response.name != "archive_fetch":
+    if not response or response.name not in (FETCH, OLD_FETCH):
         return None
     try:
         # AstrBot may append a step-budget notice to the final JSON result.
@@ -160,7 +163,7 @@ def attach(context, info, data, authorized) -> bool:
     pending = batch.pending if batch else {}
     if ident in pending:
         if pending[ident][1] != data:
-            raise ValueError("附件内容已变化，请重新取件。")
+            raise Fault("attachment_content_changed", "附件内容已变化，请重新取件。")
         return True
     if len(data) + sum(len(row[1]) for row in pending.values()) > _LIMIT:
         return False

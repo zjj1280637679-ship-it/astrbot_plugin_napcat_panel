@@ -13,7 +13,7 @@ ROUTE = "/_ncpanel/archive"
 def sample(state="ready"):
     kinds = ("file", "record", "image", "video")
     return dict(
-        v=1, version="3.0.1", rooms=3, messages=40, cache_bytes=400,
+        v=1, version="3.5.0", rooms=3, messages=40, cache_bytes=400,
         pinned_bytes=10, skipped=1, last_event=12456, running=1, pending=2,
         config=dict(cache_mib=512, max_file_mib=64, paused=False, group_archive=True,
                     allow_delegation=False, **{"cache_"+k: True for k in kinds}),

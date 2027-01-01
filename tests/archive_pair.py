@@ -18,23 +18,28 @@ async def check_retained_tools(owner):
 
     # Same qualified type as a pre-reload instance, different class identity.
     previous = type("_Tool", (FunctionTool,), {"__module__": _Tool.__module__})
-    spec = dict(name="archive_search", description="test", parameters={})
-    stale = previous(**spec)
-    wrapped = FunctionTool(**spec)
-    wrapped._wrapped = stale
     event = NS(is_admin=lambda: False, get_group_id=lambda: "201")
-    for carried in (stale, wrapped):
-        req = NS(func_tool=ToolSet([carried]), conversation=None)
+    for name in ("archive_search", "search_qq_chat_history"):
+        spec = dict(name=name, description="test", parameters={})
+        stale = previous(**spec)
+        wrapped = FunctionTool(**spec)
+        wrapped._wrapped = stale
+        for carried in (stale, wrapped):
+            req = NS(func_tool=ToolSet([carried]), conversation=None)
+            with patch.object(owner, "access", return_value=("next-room", 1)):
+                await owner.on_request(event, req)
+            current = req.func_tool.get_tool("search_qq_chat_history")
+            assert current is not carried and current._scope == "next-room"
+            assert req.func_tool.get_tool("archive_search") is None
+            await owner.on_request(NS(), req)
+            assert req.func_tool.empty()
+        other = FunctionTool(**spec)
+        req = NS(func_tool=ToolSet([other]), conversation=None)
         with patch.object(owner, "access", return_value=("next-room", 1)):
             await owner.on_request(event, req)
-        current = req.func_tool.get_tool("archive_search")
-        assert current is not carried and current._scope == "next-room"
+        assert req.func_tool.get_tool(name) is other and req.func_tool.names().count(name) == 1
         await owner.on_request(NS(), req)
-        assert req.func_tool.empty()
-    other = FunctionTool(**spec)
-    req = NS(func_tool=ToolSet([other]), conversation=None)
-    await owner.on_request(NS(), req)
-    assert req.func_tool.get_tool("archive_search") is other
+        assert req.func_tool.get_tool(name) is other and req.func_tool.names() == [name]
 
 
 async def verify(root, long_paths):

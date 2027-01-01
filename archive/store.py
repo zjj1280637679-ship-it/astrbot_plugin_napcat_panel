@@ -14,6 +14,8 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 from threading import Lock
 
+from .faults import Fault
+
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS messages(
     seq INTEGER PRIMARY KEY, id TEXT UNIQUE NOT NULL, mid TEXT UNIQUE NOT NULL,
@@ -43,6 +45,11 @@ CREATE TABLE IF NOT EXISTS forgotten(digest TEXT PRIMARY KEY) WITHOUT ROWID;
 """
 _KINDS = ("image", "video", "record", "file")
 
+# QQ pages can arrive in reverse order. Pad the decimal sequence to compare even
+# 20-digit values without overflowing SQLite integers. Local seq breaks any ties.
+_TIMELINE = "messages m LEFT JOIN qq_seq q ON q.parent=m.seq"
+_RANK = "printf('%20s', coalesce(q.real_seq, m.seq))"
+
 
 def _name(item):
     # Only retain a label. No signed URL, absolute path or transport metadata.
@@ -59,7 +66,7 @@ def _object_folder(folder):
         if (not re.fullmatch(r"[a-zA-Z]:", folder.drive)
                 or not re.fullmatch(r"[a-f0-9]{64}", folder.name)
                 or folder.resolve(strict=True) != folder):
-            raise ValueError("档案路径异常。")
+            raise Fault("invalid_archive_path", "档案路径异常。")
         return Path("\\\\?\\" + str(folder))
     return folder
 
@@ -122,15 +129,15 @@ def _bind_sequence(db, parent, msg):
     positions = json.dumps([[f["kind"], f.get("element")] for f in files])
     old = db.execute("SELECT * FROM qq_seq WHERE parent=?", (parent,)).fetchone()
     if old and kinds != [kind for kind, _ in json.loads(old["positions"])]:
-        raise ValueError("同一群消息的附件数量、类型或顺序发生变化。")
+        raise Fault("attachment_layout_conflict", "同一群消息的附件数量、类型或顺序发生变化。")
     if old and bool(native_id) != bool(old["msg_id"]):
         for row in db.execute("SELECT pos,kind,name FROM attachments WHERE parent=?", (parent,)):
             if kinds.count(row["kind"]) > 1 and row["name"] != _name(files[row["pos"]]):
-                raise ValueError("同类型附件的排列顺序无法确认。")
+                raise Fault("attachment_order_unverified", "同类型附件的排列顺序无法确认。")
     if old:
         if old["real_seq"] != real or (native_id and old["msg_id"] and
                 (old["msg_id"] != native_id or old["positions"] != positions)):
-            raise ValueError("同一群消息的原生编号发生变化。")
+            raise Fault("native_reference_conflict", "同一群消息的原生编号发生变化。")
         if native_id and not old["msg_id"]:
             db.execute("UPDATE qq_seq SET msg_id=?,positions=? WHERE parent=?",
                        (native_id, positions, parent))
@@ -144,7 +151,7 @@ def _bind_sequence(db, parent, msg):
             if prev:
                 if ((size and prev["size"] and size != prev["size"]) or
                         (md5 and prev["md5"] and md5 != prev["md5"])):
-                    raise ValueError("QQ 原件校验信息已变更。")
+                    raise Fault("origin_proof_conflict", "QQ 原件校验信息已变更。")
                 size, md5 = size or prev["size"], md5 or prev["md5"]
             db.execute("INSERT OR REPLACE INTO qq_origin VALUES(?,?,?)", (row["id"], size, md5))
 
@@ -154,7 +161,7 @@ class Store:
         self.root = Path(root).absolute()
         if (self.root.resolve() != self.root or self.root.drive.startswith("\\\\")
                 or self.root.is_symlink() or self.root.is_junction()):
-            raise ValueError("档案路径异常。")
+            raise Fault("invalid_archive_path", "档案路径异常。")
         self._opened = set()
         self._lock = Lock()
         self._room_locks = {}
@@ -177,14 +184,14 @@ class Store:
     @contextmanager
     def _db(self, scope, write=False):
         if not isinstance(scope, str) or not scope.strip():
-            raise ValueError("需要会话范围。")
+            raise Fault("invalid_archive_scope", "需要会话范围。")
         folder = self.root / hashlib.sha256(scope.encode()).hexdigest()
         if self.root.is_symlink() or self.root.is_junction():
-            raise ValueError("档案路径异常。")
+            raise Fault("invalid_archive_path", "档案路径异常。")
         folder.mkdir(parents=True, exist_ok=True)
         path = folder / "archive.sqlite3"
         if folder.is_symlink() or folder.is_junction() or path.is_symlink():
-            raise ValueError("档案路径异常。")
+            raise Fault("invalid_archive_path", "档案路径异常。")
         # Queue inside each room instead of having SQLite busy-wait on itself.
         # No cross-room lock during a transaction or a file write.
         with self._lock:
@@ -218,7 +225,7 @@ class Store:
     def ingest(self, scope, msg, *, pending=None, allowed=None):
         mid = str(msg.get("mid") or "").strip()
         if not mid:
-            raise ValueError("缺少平台消息号。")
+            raise Fault("missing_message_id", "缺少平台消息号。")
         with self._db(scope, True) as (db, folder):
             # Recheck under the same write lock as dismiss. A revoked writer
             # arriving behind the cancellation cannot reinsert its old intent.
@@ -234,13 +241,13 @@ class Store:
                 other = db.execute("""SELECT m.* FROM messages m JOIN qq_seq q
                                       ON q.parent=m.seq WHERE q.real_seq=?""", (real,)).fetchone()
                 if old and other and old["seq"] != other["seq"]:
-                    raise ValueError("平台消息和原生消息不一致。")
+                    raise Fault("message_identity_conflict", "平台消息和原生消息不一致。")
                 old = old or other
             if old:
                 if old["sender"] != str(msg.get("sender") or ""):
-                    raise ValueError("相同消息编号的发送者不一致。")
+                    raise Fault("message_sender_conflict", "相同消息编号的发送者不一致。")
                 if real and old["ts"] != int(msg["ts"]):
-                    raise ValueError("相同群序号的发送时间不一致。")
+                    raise Fault("message_time_conflict", "相同群序号的发送时间不一致。")
                 _bind_sequence(db, old["seq"], msg)
                 if real and old["mid"] == alias and mid != alias:
                     db.execute("UPDATE messages SET mid=? WHERE seq=?", (mid, old["seq"]))
@@ -254,7 +261,7 @@ class Store:
             ).lastrowid
             for i, item in enumerate(msg.get("attachments") or ()):
                 if item.get("kind") not in _KINDS:
-                    raise ValueError("无法识别附件类型。")
+                    raise Fault("unknown_attachment_kind", "无法识别附件类型。")
                 db.execute("INSERT INTO attachments(id,parent,pos,kind,name) VALUES(?,?,?,?,?)",
                            ("a_" + secrets.token_hex(10), seq, i, item["kind"], _name(item)))
             _bind_sequence(db, seq, msg)
@@ -355,9 +362,15 @@ class Store:
         with self._db(scope) as (db, _):
             return _message(db, _one(db, "SELECT * FROM messages WHERE id=?", (id,)))
 
-    def by_mid(self, scope, mid):
+    def by_mid(self, scope, mid, *, real_seq=None):
         with self._db(scope) as (db, _):
-            return _message(db, _one(db, "SELECT * FROM messages WHERE mid=?", (str(mid),)))
+            row = _one(db, "SELECT * FROM messages WHERE mid=?", (str(mid),))
+            if real_seq:
+                bound = db.execute("SELECT parent,real_seq FROM qq_seq WHERE parent=? OR real_seq=?",
+                                   (row["seq"], str(real_seq))).fetchone()
+                if bound and (bound["parent"] != row["seq"] or bound["real_seq"] != str(real_seq)):
+                    raise Fault("message_sequence_conflict", "同一 QQ 消息号对应的群序号已变化。")
+            return _message(db, row)
 
     def source_info(self, scope, id):
         with self._db(scope) as (db, _):
@@ -372,48 +385,113 @@ class Store:
             return _info(db, id)
 
     def search(self, scope, *, keyword="", sender="", kind="", start=0, end=0,
-               before="", limit=10):
-        """Descending keyset pagination. start and end are inclusive Unix seconds."""
+               before="", limit=10, media_kind=None, order="desc", with_sequence=False,
+               exclude_mid=""):
+        """Inclusive Unix second bounds. Resume after the last ID in the chosen order."""
+        return self._search(scope, keyword, sender, kind, start, end, order, limit, media_kind,
+                            exclude_mid, before=before, with_sequence=with_sequence)["messages"]
+
+    def search_page(self, scope, *, keyword="", sender="", kind="", start=0, end=0,
+                    order="desc", limit=8, page=None, exclude_mid="", media_kind=None):
+        """Count local matches and optionally read a 1-based page in the same snapshot."""
+        if type(limit) is not int or not 1 <= limit <= 100:
+            raise ValueError("每页条数无效。")
+        if page is not None and (type(page) is not int or page < 1):
+            raise ValueError("页码从 1 开始。")
+        return self._search(scope, keyword, sender, kind, start, end, order, limit, media_kind,
+                            exclude_mid, count=True, page=page)
+
+    def _search(self, scope, keyword, sender, kind, start, end, order, limit, media_kind,
+                exclude_mid, *, before="", with_sequence=False, count=False, page=None):
+        if order not in ("asc", "desc"):
+            raise ValueError("检索顺序须为 asc 或 desc。")
+        op, direction = (">", "ASC") if order == "asc" else ("<", "DESC")
         with self._db(scope) as (db, _):
             where = ["m.ts>=:start"]
             args = dict(start=int(start), end=int(end), sender=str(sender), kind=kind,
                         key=keyword, limit=min(100, max(1, int(limit))))
             if end:
                 where.append("m.ts<=:end")
+            if exclude_mid:
+                where.append("""(m.mid<>:excluded OR EXISTS
+                             (SELECT 1 FROM attachments a WHERE a.parent=m.seq))""")
+                args["excluded"] = str(exclude_mid)
             if before:
-                row = _one(db, "SELECT ts,seq FROM messages WHERE id=?", (before,))
+                row = _one(db, f"SELECT m.ts,{_RANK} AS rank,m.seq FROM {_TIMELINE} WHERE m.id=?",
+                           (before,))
                 args.update(dict(row))
-                where.append("(m.ts,m.seq)<(:ts,:seq)")
+                where.append(f"(m.ts,{_RANK},m.seq){op}(:ts,:rank,:seq)")
             if sender:
                 if str(sender).isdigit():
                     where.append("m.sender=:sender")
                 else:
                     where.append("(m.sender=:sender OR instr(lower(m.nick),lower(:sender)))")
-            if kind:
-                where.append("""EXISTS (SELECT 1 FROM attachments a
-                              WHERE a.parent=m.seq AND a.kind=:kind)""")
+            if kind == "text":
+                where.append("trim(m.text, char(9,10,11,12,13,32,12288))<>''")
+            elif kind and kind != "all":
+                test = "a.kind=:kind"
+                if kind == "video" and media_kind:
+                    # Apply the adapter's file classification *before* LIMIT and pagination.
+                    db.create_function("file_kind", 1, lambda name: media_kind(
+                        {"kind": "file", "name": name}), deterministic=True)
+                    test += " OR (a.kind='file' AND file_kind(a.name)=:kind)"
+                where.append(f"EXISTS (SELECT 1 FROM attachments a WHERE a.parent=m.seq AND ({test}))")
             if keyword:
-                where.append("""(instr(lower(m.text),lower(:key))
-                    OR instr(lower(m.notes),lower(:key))
-                    OR EXISTS (SELECT 1 FROM attachments a WHERE a.parent=m.seq AND
-                       (instr(lower(a.name),lower(:key)) OR instr(lower(a.notes),lower(:key)))))""")
-            sql = "SELECT * FROM messages m WHERE " + " AND ".join(where)
-            rows = db.execute(sql + " ORDER BY ts DESC,seq DESC LIMIT :limit", args)
-            return [_message(db, row) for row in rows]
+                # Search note labels and visible values, never serialized keys or author IDs.
+                needle = keyword.lower()
 
-    def around(self, scope, id, radius=5):
+                def note_match(raw):
+                    return any(needle in label.lower() or needle in note["value"].lower()
+                               for label, note in json.loads(raw).items())
+
+                db.create_function("note_match", 1, note_match, deterministic=True)
+                where.append("""(instr(lower(m.text),lower(:key))
+                    OR (m.notes<>'{}' AND note_match(m.notes))
+                    OR EXISTS (SELECT 1 FROM attachments a WHERE a.parent=m.seq AND
+                       (instr(lower(a.name),lower(:key)) OR (a.notes<>'{}' AND note_match(a.notes)))))""")
+            predicate = " AND ".join(where)
+            result = {"messages": []}
+            args["offset"] = 0
+            if count:
+                stats = db.execute(f"""SELECT COUNT(*), MIN(m.ts), MAX(m.ts)
+                                     FROM messages m WHERE {predicate}""", args).fetchone()
+                total, earliest, latest = stats
+                result.update(total=total, earliest=earliest, latest=latest)
+                if page is None or (page - 1) * limit >= total:
+                    return result
+                args["offset"] = (page - 1) * limit
+            # Only the internal local/QQ merge needs these tie-breakers.
+            fields = "m.*,q.real_seq,m.seq AS _local_seq" if with_sequence else "m.*"
+            sql = f"""SELECT {fields} FROM {_TIMELINE} WHERE {predicate}
+                    ORDER BY m.ts {direction},{_RANK} {direction},m.seq {direction}
+                    LIMIT :limit OFFSET :offset"""
+            result["messages"] = [_message(db, row) for row in db.execute(sql, args)]
+            return result
+
+    def around(self, scope, id, radius=5, *, with_sequence=False):
         with self._db(scope) as (db, _):
             ts, seq = _anchor(db, id)
             n = min(50, max(0, int(radius)))
-            previous = db.execute("""SELECT * FROM messages WHERE (ts,seq)<(?,?)
-                                   ORDER BY ts DESC,seq DESC LIMIT ?""", (ts, seq, n))
-            following = db.execute("""SELECT * FROM messages WHERE (ts,seq)>=(?,?)
-                                    ORDER BY ts,seq LIMIT ?""", (ts, seq, n + 1))
-            return [_message(db, row) for row in [*reversed(list(previous)), *following]]
+            base = f"SELECT m.*,q.real_seq FROM {_TIMELINE}"
+            anchor = _one(db, base + " WHERE m.seq=?", (seq,))
+            key = (ts, anchor["real_seq"] or seq, seq, n)
+
+            def side(op, direction):
+                return db.execute(f"""{base} WHERE (m.ts,{_RANK},m.seq) {op} (?,printf('%20s',?),?)
+                                   ORDER BY m.ts {direction},{_RANK} {direction},m.seq {direction}
+                                   LIMIT ?""", key).fetchall()
+
+            rows = [*reversed(side("<", "DESC")), anchor, *side(">", "ASC")]
+            result = [_message(db, row) for row in rows]
+            if not with_sequence:
+                for row in result:
+                    row.pop("real_seq")
+            return result
 
     def save(self, scope, id, data, *, cached=False, repair=None, pending=None):
         if not isinstance(data, bytes) or not data:
-            raise ValueError("附件内容为空或类型错误。")
+            code = "empty_content" if isinstance(data, bytes) else "invalid_content"
+            raise Fault(code, "附件内容为空或类型错误。")
         with self._db(scope, True) as (db, folder):
             row = _one(db, "SELECT blob,original,cached_at FROM attachments WHERE id=?", (id,))
             if pending is not None and (not pending() or not db.execute(
@@ -423,10 +501,10 @@ class Store:
             name = _digest(folder, data)
             if row["original"] and row["original"] != name and not (
                     repair and old == repair == row["original"] and row["cached_at"] is not None):
-                raise ValueError("附件已有不同的原件。")
+                raise Fault("original_conflict", "附件已有不同的原件。")
             path = _object_folder(folder) / name
             if path.is_symlink() or (path.exists() and path.stat().st_nlink != 1):
-                raise ValueError("原件路径异常。")
+                raise Fault("invalid_original_path", "原件路径异常。")
             if not path.exists():
                 fp = tempfile.NamedTemporaryFile(dir=path.parent, prefix="pending-",
                                                  suffix=".part", delete=False)
@@ -441,7 +519,7 @@ class Store:
                 finally:
                     Path(fp.name).unlink(missing_ok=True)
             elif _digest(folder, path) != name:
-                raise ValueError("本地原件校验失败。")
+                raise Fault("stored_checksum_mismatch", "本地原件校验失败。")
             if pending is not None and not pending():
                 raise PermissionError("待办已取消")
             when = (row["cached_at"] if old else time.time_ns()) if cached else None
@@ -482,16 +560,21 @@ class Store:
             if not name:
                 return None
             if not re.fullmatch("[0-9a-f]{64}", name):
-                raise ValueError("档案编号无效。")
+                raise Fault("invalid_object_id", "档案编号无效。")
             path = _object_folder(folder) / name
-            if (path.is_symlink() or not path.is_file() or path.stat().st_nlink != 1
-                    or _digest(folder, path) != name):
-                raise ValueError("原件丢失或校验失败。")
+            if path.is_symlink():
+                raise Fault("invalid_original_path", "原件路径异常。")
+            if not path.is_file():
+                raise Fault("stored_original_unavailable", "原件丢失或校验失败。")
+            if path.stat().st_nlink != 1:
+                raise Fault("invalid_original_path", "原件路径异常。")
+            if _digest(folder, path) != name:
+                raise Fault("stored_checksum_mismatch", "本地原件校验失败。")
             return path
 
     def note(self, scope, id, key, value, author):
         if not isinstance(key, str) or not key.strip() or not isinstance(value, str):
-            raise ValueError("标注需要名称和文本。")
+            raise Fault("invalid_note", "标注需要名称和文本。")
         with self._db(scope, True) as (db, _):
             table = "attachments" if str(id).startswith("a_") else "messages"
             row = _one(db, f"SELECT notes FROM {table} WHERE id=?", (id,))

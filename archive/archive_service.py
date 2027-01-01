@@ -95,7 +95,7 @@ class ArchiveControl:
             raise RuntimeError('档案库已重载')
         inbox = owner.inbox
         counts = {k:dict(v, failed=inbox.failed.get(k,0)) for k,v in data['counts'].items()}
-        return {**data, 'v':1, 'version':'3.0.1', 'bridge':bridge, 'counts':counts,
+        return {**data, 'v':1, 'version':'3.5.0', 'bridge':bridge, 'counts':counts,
                 'config':self._config(), 'running':inbox.running,
                 'pending':sum(r['pending'] for r in counts.values()),
                 'reasons':{k:inbox.stats.get(k,0) for k in _REASONS}}

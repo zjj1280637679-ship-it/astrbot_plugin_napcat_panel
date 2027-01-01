@@ -2,9 +2,13 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import path from "node:path";
+import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 const {chromium}=createRequire(import.meta.url)("playwright");
 const dashboard=path.resolve(import.meta.dirname,"..","views","dashboard");
+const manifest=readFileSync(new URL("../metadata.yaml", import.meta.url),"utf8");
+const version=manifest.match(/^version:\s*["']?(\d+\.\d+\.\d+)["']?\s*$/m)?.[1];
+assert.ok(version, "metadata.yaml must contain a version");
 
 test("one sidebar switches between console and archive controls", async t=>{
   const browser=await chromium.launch({executablePath:process.env.CHROME_PATH || undefined});
@@ -17,7 +21,7 @@ test("one sidebar switches between console and archive controls", async t=>{
   const cfg={cache_record:true,cache_file:true,cache_video:true,cache_image:true,
              paused:false, max_file_mib:64,cache_mib:512,group_archive:true,allow_delegation:false};
   const record={
-    config:cfg,version:"3.0.1",cache_bytes:1697356015,pinned_bytes:1024,rooms:24,
+    config:cfg,version,cache_bytes:1697356015,pinned_bytes:1024,rooms:24,
     pending:3,running:2,messages:18475,skipped:0,last_event:1795840133,
     counts:Object.fromEntries(["image","video","record","file"].map((k,i)=>[k,{
         indexed:[3508,109,45,87][i],cached:[3479,94,40,79][i],pinned:i,pending:i===0?0:1,failed:i%3
@@ -73,7 +77,7 @@ test("one sidebar switches between console and archive controls", async t=>{
   assert.match(await get("aLast").innerText(), /尚无成功/);
   assert.match(await get("archiveTime").innerText(), /最近收录/);
   assert.doesNotMatch(await get("archiveView").innerText(), /档案库 \d|安装或启用|配套版本/);
-  assert.match(await p.locator("footer").innerText(), /猫窝 · 3\.0\.1/);
+  assert.equal((await p.locator("footer").innerText()).split("\n")[0], `NapCat 猫窝 · ${version}`);
   assert.equal((await get("aMessages").innerText()).replaceAll(",",""),"18475");
   assert.match(await get("aReasons").innerText(), /来源不可用 1/);
   const view=page.frame({url:"http://panel.invalid/index.html"});

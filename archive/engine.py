@@ -16,13 +16,16 @@ from astrbot.core.agent.tool import ToolSet
 from astrbot.core.resource_settings import resolve_tools
 
 from . import HOST_MODULE, NAME, qq, roaming
+from .faults import Fault
 from .inbox import Inbox
+from .names import FETCH, OLD_FETCH, projected
 from .native_transport import NativeTransport
 from .store import Store
 from .tools import ArchiveFetch, _Tool, make_tools
 
 MIB = 1024 * 1024
 _VOICE_DELAYS = (0.4, 1.0, 2.0, 3.0, 4.0)
+_OLD_SELECTION = object()
 MODES = {"关闭": 0, "开启": 1, "关闭委派": 1, "开启委派": 2, "默认": None}
 
 
@@ -48,8 +51,10 @@ class QQArchive:
         self.cache_slots = asyncio.Semaphore(2)
         self.max_bytes = min(512, max(1, int(self.cfg.get("max_file_mib", 64)))) * MIB
         self.quota = max(0, int(self.cfg.get("cache_mib", 512))) * MIB
-        self.warning_after = 0
+        self.warning_after = {}
         self.fetch_tool = ArchiveFetch(self)
+        self.fetch_admin = False
+        self.fetch_disabled = False
         self.attachment_sink = None
         self._exports = {}
         self.inbox = Inbox(self, _VOICE_DELAYS)
@@ -59,16 +64,29 @@ class QQArchive:
         # This is the only registered tool. It never stores a caller or a room.
         # add_llm_tools replaces by name. Never displace a different plugin.
         manager = getattr(self.context, "get_llm_tool_manager", lambda: None)()
-        matches = [t for t in getattr(manager, "func_list", ()) if t.name == self.fetch_tool.name]
+        registered = getattr(manager, "func_list", ())
+        # An inactive legacy entry still shadows an explicit child selection in
+        # manager.get_func(). Remove only our own stale instances, by identity.
+        stale = {id(t) for t in registered if t.name == OLD_FETCH and ArchiveFetch.owns(t)}
+        if stale:
+            for old in registered:
+                if id(old) in stale:
+                    old.active = False
+            if isinstance(registered, list):
+                registered[:] = [t for t in registered if id(t) not in stale]
+        matches = [t for t in registered if t.name == FETCH]
         if any(not ArchiveFetch.owns(t) for t in matches):
             self.fetch_tool.active = False
-            logger.warning("archive_fetch is already owned by another plugin. Archive delegation disabled.")
+            logger.warning("%s 已被其他插件占用，已暂停猫窝附件委派。", FETCH)
         elif not any(t is self.fetch_tool for t in matches):
             self.context.add_llm_tools(self.fetch_tool)
             # The manager may infer a submodule in an unregistered context.
             self.fetch_tool.handler_module_path = HOST_MODULE
             for previous in matches:
                 previous.active = False
+        if manager is not None and hasattr(manager, "get_registered_tools"):
+            # A rename must not silently drop an existing administrator's restrictions.
+            await self._legacy_permissions()
         try:
             from .media_adapter import attach
         except ImportError:
@@ -81,6 +99,23 @@ class QQArchive:
             logger.warning("猫窝的群历史通道暂不可用，本地索引仍可使用。")
 
         await self.inbox.recover()
+
+    async def _legacy_permissions(self):
+        from astrbot.core import sp
+        from astrbot.core.resource_settings import SETTINGS_SCOPE, legacy_setting, tool_ref
+
+        try:
+            alias = ArchiveFetch(self, canonical=self.fetch_tool)
+            old = await sp.get_async(SETTINGS_SCOPE, "global", tool_ref(alias).key, {})
+            inactive = await legacy_setting("inactivated_llm_tools", [])
+            access = await legacy_setting("tool_permissions", {})
+            self.fetch_disabled = not old.get("enabled", OLD_FETCH not in inactive)
+            self.fetch_admin = old.get("permission", access.get("_default", {}).get(OLD_FETCH)) == "admin"
+        except Exception:
+            self.fetch_disabled = True
+            logger.warning("旧取件权限读取失败，已暂停猫窝附件委派。")
+        if self.fetch_disabled:
+            self.fetch_tool.active = False
 
     def access(self, event):
         scope = qq.scope_of(event)
@@ -107,14 +142,14 @@ class QQArchive:
             return False
         cfg = self.context.get_config(umo=event.unified_msg_origin)
         sub = cfg.get("agent", {}).get("config", {}).get("subagents", {})
-        return sub.get("enabled") is True and self.fetch_tool.active
+        return sub.get("enabled") is True and self.fetch_tool.active and not self.fetch_disabled
 
     def check_attachment(self, event, id):
         """Recheck delegation and return the room key. Only fetch verifies membership."""
         if not self.delegation_enabled(event):
             raise PermissionError("当前会话未授权子代理取件。")
         if not isinstance(id, str) or not re.fullmatch("a_[0-9a-f]{20}", id):
-            raise ValueError("需要档案库的 a_ 附件号。")
+            raise Fault("invalid_attachment_id", "需要档案库的完整 a_ 附件号。")
         scope, _ = self.access(event)
         return scope
 
@@ -174,9 +209,12 @@ class QQArchive:
         )
 
     def _warn(self, reason):
-        if time.monotonic() >= self.warning_after:
-            logger.warning(f"消息档案库 {reason}。一分钟内相同类型的提醒将合并。")
-            self.warning_after = time.monotonic() + 60
+        now = time.monotonic()
+        if now < self.warning_after.get(reason, 0):
+            return
+        self.warning_after = {key: until for key, until in self.warning_after.items() if until > now}
+        self.warning_after[reason] = now + 60
+        logger.warning(f"消息档案库 {reason}。一分钟内相同类型的提醒将合并。")
 
     async def capture(self, event: AstrMessageEvent):
         scope, mode = self.access(event)
@@ -191,8 +229,10 @@ class QQArchive:
                 except LookupError:
                     continue  # A forgotten message must stay deleted.
                 except ValueError:
-                    self._warn("跳过与档案不一致的单条记录")
+                    self._warn("跳过未通过校验的单条归档记录")
                     continue  # A stale quote must not discard the current message.
+        except Fault as exc:
+            self._warn("本条归档失败 " + exc.code)
         except Exception as exc:
             self._warn("本条归档失败 " + type(exc).__name__)
 
@@ -221,14 +261,14 @@ class QQArchive:
         repair = None
         if path:
             if info["size"] > self.max_bytes:
-                raise ValueError("已超出当前单件读取上限。")
+                raise Fault("too_large", qq.SIZE_LIMIT_ERROR)
             data = await asyncio.to_thread(path.read_bytes)
             proof = await asyncio.to_thread(self.store.origin, scope, ident)
             try:
                 await asyncio.to_thread(qq.validate_original, info, data, **proof)
             except ValueError:
                 if not info["cached"]:
-                    raise ValueError("已收藏原件与 QQ 校验信息冲突，保留收藏并停止交付。") from None
+                    raise Fault("pinned_mismatch", "已收藏原件与 QQ 校验信息冲突，保留收藏并停止交付。") from None
                 repair, path = path.name, None
         if not path:
             self.check(event, scope)
@@ -280,8 +320,12 @@ class QQArchive:
         """Import bytes produced by another plugin without granting filesystem access."""
         scope, _ = self.access(event)
         self.check(event, scope)
-        if not isinstance(data, bytes) or not 0 < len(data) <= self.max_bytes:
-            raise ValueError("内容为空或超出单件上限。")
+        if not isinstance(data, bytes):
+            raise Fault("invalid_content", "写入档案的内容须为字节数据。")
+        if not data:
+            raise Fault("empty_content", "没有可写入档案的内容。")
+        if len(data) > self.max_bytes:
+            raise Fault("too_large", "写入内容超出单件上限。")
         msg = dict(mid="local-" + secrets.token_hex(12), ts=int(time.time()),
                    sender=event.get_self_id(), nick="档案库", text="",
                    attachments=[dict(kind=kind, name=name)])
@@ -294,30 +338,101 @@ class QQArchive:
             raise
 
     async def on_request(self, event: AstrMessageEvent, req: ProviderRequest):
-        # Some runners carry a previous request's tools forward. Drop these
-        # event-bound instances even when this room has no archive permission.
+        # The host may pass a shared registry or a previous turn's tools.
+        original = req.func_tool.tools if req.func_tool else []
+        tools = ToolSet([t for t in original if not _room_tool(t) and not ArchiveFetch.owns(t)])
         if req.func_tool:
-            allowed = self.delegation_enabled(event)
-            req.func_tool = ToolSet([
-                t for t in req.func_tool.tools if not _room_tool(t)
-                and (not ArchiveFetch.owns(t)
-                     or (allowed and getattr(t, "_wrapped", t) is self.fetch_tool))
-            ])
+            req.func_tool = tools
         scope, mode = self.access(event)
         if not mode:
             return
-        # Never add room-bound tools to the host's potentially shared registry.
-        tools = ToolSet(list(req.func_tool.tools) if req.func_tool else [])
-        candidates = list(make_tools(self, event, scope, tools))
+
+        selection = None
         if req.conversation:
             _, selected, _ = await self.context.persona_manager.resolve_selected_persona(
                 umo=event.unified_msg_origin, platform_name=event.get_platform_name(),
             )
-            candidates = resolve_tools(selected.get("tools") if selected else None, candidates)
-        for tool in candidates:
+            selection = selected.get("tools") if selected else None
+        saved_selection = selection
+        selection = projected(selection)
+        remote = bool(event.get_group_id() and self.native.available())
+
+        delegate = None
+        spawn = tools.get_tool("spawn_agent")
+        if (spawn and spawn.active and self.delegation_enabled(event)
+                and not tools.get_tool(FETCH)):
+            for tool in original:
+                raw = getattr(tool, "_wrapped", tool)
+                if isinstance(raw, _Tool) and raw.matches(self, event, scope):
+                    tool = raw._delegate
+                if (getattr(tool, "_wrapped", tool) is self.fetch_tool
+                        and resolve_tools(selection, [tool])):
+                    delegate = tool
+                    break
+            if (delegate is None and resolve_tools(selection, [self.fetch_tool])
+                    and not resolve_tools(saved_selection, [self.fetch_tool])
+                    and not tools.get_tool(OLD_FETCH)):
+                # The host pre-filters old explicit names before this hook. Only the
+                # per-turn authorized pool may supply the missing guarded instance.
+                delegate = _OLD_SELECTION
+        candidates = make_tools(self, event, scope, tools, remote=remote,
+                                delegate=delegate, selection=selection)
+        for tool in resolve_tools(selection, candidates):
             if not tools.get_tool(tool.name):
                 tools.add_tool(tool)
         req.func_tool = tools
+
+    def bind_delegation(self, event, run_context):
+        """The native runner has made a separate, per-parent set at agent begin."""
+        agent = run_context.context
+        if getattr(agent, "event", None) is not event:
+            return
+        if getattr(agent, "is_subagent", False):
+            self._child_catalog(event, getattr(run_context, "tools", None))
+            return
+        tools = getattr(agent, "delegable_tools", None)
+        if tools is None or tools is getattr(run_context, "tools", None):
+            return
+        scope, _ = self.access(event)
+        fetch = None
+        for tool in tools.tools:
+            raw = getattr(tool, "_wrapped", tool)
+            if isinstance(raw, _Tool) and raw.matches(self, event, scope):
+                fetch = raw._delegate
+                break
+        # Main-only actions never appear in the child's tool catalog.
+        tools.tools[:] = [t for t in tools.tools if not _room_tool(t) and not ArchiveFetch.owns(t)]
+        if not self.delegation_enabled(event) or tools.get_tool(FETCH):
+            return
+        pool = getattr(agent, "plugin_tools", None)
+        authorized = pool.get_tool(FETCH) if isinstance(pool, ToolSet) else None
+        if getattr(authorized, "_wrapped", authorized) is self.fetch_tool and authorized.active:
+            if fetch is _OLD_SELECTION and not pool.get_tool(OLD_FETCH):
+                fetch = authorized
+            # Dedicated subagents have their own exact-name selection. Give only
+            # their resolver a private alias without touching the shared registry.
+            if not pool.get_tool(OLD_FETCH) and not tools.get_tool(OLD_FETCH):
+                alias = ArchiveFetch(self, canonical=authorized)
+                agent.plugin_tools = ToolSet([*pool.tools, alias])
+        if getattr(fetch, "_wrapped", fetch) is self.fetch_tool and fetch.active:
+            tools.add_tool(fetch)
+
+    def _child_catalog(self, event, tools):
+        """Collapse a child persona's legacy selection to its authorized real tool."""
+        if not isinstance(tools, ToolSet):
+            return
+        selected = [t for t in tools.tools if ArchiveFetch.owns(t)]
+        tools.tools[:] = [t for t in tools.tools if not _room_tool(t) and not ArchiveFetch.owns(t)]
+        if not selected or tools.get_tool(FETCH) or not self.delegation_enabled(event):
+            return
+        for tool in selected:
+            raw = getattr(tool, "_wrapped", tool)
+            if not tool.active or getattr(raw, "_owner", None) is not self:
+                continue
+            canonical = raw.canonical if raw.canonical is not None else tool
+            if canonical.active and getattr(canonical, "_wrapped", canonical) is self.fetch_tool:
+                tools.add_tool(canonical)
+                break
 
     async def finish_exports(self, event, run_context, response):
         """A child can outlive the parent QQ event. Release files on its own turn."""
