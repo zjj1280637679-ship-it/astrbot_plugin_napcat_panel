@@ -6,6 +6,9 @@ imports here eager. Neither terminate() nor plugin-unloaded identifies a purge.
 from __future__ import annotations
 
 import asyncio
+import os
+import re
+import stat
 from pathlib import Path
 
 try:
@@ -13,6 +16,7 @@ try:
 except ImportError:  # A dashboard-free runtime can still load plugins.
     _PublicError = RuntimeError
 
+from .archive.store import _object_folder
 from .managed_exit import stop_managed
 from .portable_install import _plain
 
@@ -20,6 +24,35 @@ _NAME = "astrbot_plugin_napcat_panel"
 _METHOD = "_cleanup_plugin_optional_artifacts"
 _RELEASE = "_napcat_panel_release_cleanup"
 _RETRY = "请退出猫窝的 NapCat 和内置 QQ，重装猫窝后再次勾选删除持久化数据。"
+
+
+def _unlink_long_blobs(root: Path) -> None:
+    """Handle only long archive files native Windows removal cannot address."""
+    if os.name != "nt":
+        return
+    rooms = root / "archive" / "rooms"
+    if not _plain(rooms):
+        raise ValueError("Unsafe archive path")
+    if not rooms.is_dir():
+        return
+    for room in rooms.iterdir():
+        if not re.fullmatch(r"[0-9a-f]{64}", room.name):
+            continue
+        if not _plain(room) or not room.is_dir():
+            raise ValueError("Unsafe archive room")
+        folder = _object_folder(room)
+        if folder == room:
+            continue
+        # Leave the database, all directories and ordinary paths to AstrBot.
+        for blob in folder.iterdir():
+            if not re.fullmatch(r"[0-9a-f]{64}", blob.name):
+                continue
+            info = blob.lstat()
+            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                    or info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                    or not _plain(room)):
+                raise ValueError("Unsafe archive file")
+            blob.unlink()
 
 
 def attach_cleanup(context, source: Path) -> bool:
@@ -84,6 +117,9 @@ def attach_cleanup(context, source: Path) -> bool:
                 ) from exc
 
             try:
+                await asyncio.to_thread(_unlink_long_blobs, root)
+                if not _plain(root) or not _plain(legacy):
+                    raise ValueError("Plugin data path changed")
                 result = await original(*args, **options)
                 # AstrBot logs removal errors but otherwise reports success.
                 for path in (root, legacy):

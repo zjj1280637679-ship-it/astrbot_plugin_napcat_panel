@@ -5,3 +5,9 @@ __pycache__/
 data/
 views/dashboard/local_auth.js
 views/dashboard/local_config.js
+*.zip
+*.db
+*.sqlite3
+*.mjs.gz
+node_modules/
+tests/preview-*.png

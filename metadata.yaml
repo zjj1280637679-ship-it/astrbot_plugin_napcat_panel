@@ -1,10 +1,10 @@
 name: astrbot_plugin_napcat_panel
 display_name: "NapCat 猫窝"
-desc: "一键连接机器人。登录 QQ 后点一下，猫窝自动填好已有 OneBot v11 的地址、端口和令牌。在 AstrBot 侧栏安装 NapCat 与 QQ，重开直达控制台。"
-version: "2.2.3"
+desc: "在侧栏安装 NapCat 与 QQ，扫码后一键连接机器人。内置群历史扩展与消息、附件档案库，支持按群检索、四类原件缓存、断点恢复和子代理取件。"
+version: "3.0.1"
 author: zjj1280637679-ship-it
 repo: https://github.com/zjj1280637679-ship-it/astrbot_plugin_napcat_panel
-astrbot_version: ">=4.30.5"
+astrbot_version: ">=4.30.5,<5"
 support_platforms:
   - aiocqhttp
 tags:
@@ -16,4 +16,4 @@ views:
   - name: dashboard
     target: plugin_page
     title: "NapCat 猫窝"
-    description: "登录 QQ 后一键连接机器人，免填地址和令牌。重开侧栏直达 NapCat 控制台。"
+    description: "登录 QQ 后一键连接机器人，免填地址和令牌。重开直达控制台，切到「消息与附件」可管理收件与缓存。"

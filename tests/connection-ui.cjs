@@ -92,9 +92,11 @@ test("sidebar navigation and one-click connection", async t => {
   await control('#connection[data-state="waiting"]').waitFor();
   assert(await link.isDisabled());
   assert.equal(count("connect"), 1);
-  status = {...ready, bot: "connected", can_link: false};
+  status = {...ready, bot: "connected", can_link: false, history:"unverified"};
   await control('#connection[data-state="connected"]').waitFor();
   assert.match(await link.innerText(), /机器人已连接/);
+  assert.match(await control("#linkHint").innerText(), /核对群历史/);
+  assert.doesNotMatch(await control("#linkHint").innerText(), /群历史已接入/);
 
   // QQ can briefly go offline while the existing OneBot socket stays open.
   // Show the login state, then recover in place without reconnecting or navigating.

@@ -69,6 +69,7 @@ class TestNapCatPanelWave0Security(AioHTTPTestCase):
     async def test_windows_launcher_uses_matching_shell_cwd_and_portable_qq(self):
         shell = Path("private")
         nd = shell / "versions/9.9.33-52230/resources/app/napcat"
+        self.plugin._owner = AsyncMock(side_effect=["free", "owned"])
         self.plugin._is_napcat_online = AsyncMock(return_value=True)
         with patch("astrbot_plugin_napcat_panel.main.shell_core", return_value=nd), \
              patch("astrbot_plugin_napcat_panel.main._hidden_popen") as launch:

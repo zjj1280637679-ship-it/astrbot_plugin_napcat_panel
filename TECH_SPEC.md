@@ -1,4 +1,24 @@
-# 猫窝 2.2.3 的运行方式
+# 猫窝 3.0.1 的运行方式
+
+## 一个插件与一份收件状态
+
+AstrBot 只加载 astrbot_plugin_napcat_panel。主类持有一个 QQArchive 对象并转发收件、档案命令、模型请求和子代理清理事件。档案代码位于 archive 子包，没有第二个 Star、插件服务或安装依赖。archive_fetch 由猫窝持有，会话工具只附加到当前获准请求。停用时撤销取件能力、释放待办和通道，磁盘任务保留。
+
+侧栏沿用猫窝本机鉴权，直接访问同一对象的汇总接口。缓存操作不接受权限参数，默认权限提交包含变更前和变更后的两项值。配置保存在猫窝数据的 archive/settings.json，显式会话规则保存在 archive/rooms.json。每个账号及会话拥有各自的 SQLite 数据库和原件目录。写入采用按会话互斥和 SQLite FULL 同步。索引和待办同事务提交。每个会话最多一个在途下载，全局两个名额。
+
+旧版路径仅用于接收 0.4.0 资料和兼容已在运行的 QQ。首次接管时核验目录和设置，按迁移清单同盘改名。失败后重载只继续未完成的步骤。两个有效数据源不能自动合并。桥接兼容依据受管 QQ 的进程与启动时间，后续启动统一指向 archive/native_inbox。删除猫窝持久化数据会同时移除已迁入的档案。
+
+群历史入口保持协议 v1。状态检查以不含群和账号的空日历请求验证带签名的输入拒绝，参数检查发生在调用 QQ 群接口之前。签名未通过或超时不显示已就绪。通道验证不会查询群记录，也不更新历史业务成功时间。
+
+## 按需连接群历史扩展
+
+群历史扩展版本为 0.1.3。仓库仅包含自有源码和[第三方许可说明](history/NOTICE.md)。首次启动时，archive_entry.py 校验原版 4.18.42 的 napcat.mjs 和支持文件，只在插件数据目录准备单独的 archive-extension-0.1.3。原始安装文件、配置与登录信息不写入仓库。
+
+该版本的入口只支持固定 SHA-256 对应的运行时绑定。组装过程在临时目录完成，校验兼容入口、四个源码模块和支持树后切换。后续启动会重新校验，版本不符、文件变动或已显式停用时使用原入口。原包仍显示 4.18.42。若将来更换 NapCat 版本，应先重新核验接口和支持文件，再更新摘要。
+
+在受管的兼容 NapCat 已运行且新版入口尚未生成时，侧栏提示用户择机重启 NapCat。更新插件不会自动结束 QQ。重启后以签名通道及实际查询结果确认能力。已接入旧扩展的会话仍可继续服务。
+
+主对话通过当前会话的工具检索、标注和交付原件。AstrBot 的 spawn_agent 负责选择子代理，archive_fetch 会检查会话、授权与附件归属。原生 Google GenAI 的媒体适配层按需附加原件，其他提供商走通用工具结果或文件交付。新装默认关闭委派，模型、人格与子代理沿用 AstrBot 自身设置。
 
 ## 一键连接机器人
 
@@ -45,12 +65,19 @@ AstrBot 4.30.5 的插件卸载、更新和重载都会调用同一个 terminate 
 
 用户勾选「同时删除插件持久化数据」时，原生卸载流程会传入 delete_data。4.30.5 没有向插件公开这个标记的生命周期事件。猫窝在宿主导入该插件时，仅对当前 PluginManager 实例的私有方法 _cleanup_plugin_optional_artifacts 安装适配器，不改动 AstrBot 文件。重载时替换自身，卸载时解除。适配器按实际安装目录、插件标识和布尔标记匹配，其余请求交还原方法。已禁用的插件在这个版本里仍会被导入。
 
-清理前核对插件数据目录、安装记录、可执行文件、PID 和创建时间。仅结束已验证副本中的 QQ.exe 和 NapCatWinBootMain.exe。Windows 上使用进程终止操作，未保存的状态可能丢失。待进程退出后由 AstrBot 删除数据，随后复核 plugin_data 与 plugins_data 下的插件目录。进程归属不明、仍有文件占用或目录未消失时向管理页报告失败。此时原生流程可能已删掉面板代码，解除占用后需重新安装插件再卸载。
+清理前核对插件数据目录、安装记录、可执行文件、PID 和创建时间。仅结束已验证副本中的 QQ.exe 和 NapCatWinBootMain.exe。Windows 上使用进程终止操作，未保存的状态可能丢失。勾选删除数据时，猫窝先核验并清理 Windows 超长路径下的原件，再由 AstrBot 删除其余数据，随后复核 plugin_data 与 plugins_data 下的插件目录。进程归属不明、仍有文件占用或目录未消失时向管理页报告失败。此时原生流程可能已删掉面板代码，解除占用后需重新安装插件再卸载。
 
 适配器依赖 4.30.5 的加载顺序与内部接口。若插件不能导入、手动删目录或宿主改变接口，自动退出无法保证。升级 AstrBot 后需复验原生卸载路径。
 
 ## 测试
 
-使用临时 ASTRBOT_ROOT 和 AstrBot 依赖环境运行 unittest。模拟测试覆盖固定包布局、离线原包、并发和中断、重新下载、非本实例干扰。实际安装应从不存在插件数据目录、没有 QQ 运行进程的环境开始，对照来源核实三个原包，最后检查内嵌的 NapCat 原生登录页。故障测试仅在隔离进程中阻断安装器的上游请求，分别验证独立归档和三文件离线恢复。侧栏回归使用模拟登录和握手状态。真实扫码和消息收发需由账号持有人验证。
+用 AstrBot 4.30.5 的 Python 3.12 环境，在名为 astrbot_plugin_napcat_panel 的插件目录执行下面的命令。将 `<AstrBot根目录>` 替换为包含 astrbot 子目录的源代码根目录。Node.js 24、Playwright 和 Chromium 仅供开发测试。可通过 CHROME_PATH 指定 Chrome 路径。
 
-前端回归测试使用 Node.js、Playwright 和 Chromium。在开发环境准备这些依赖后，在仓库根目录运行 `node --test tests/connection-ui.cjs`。如需指定本机 Chrome，可设置 `CHROME_PATH`。测试拦截全部页面请求，模拟登录、连接和换票，不访问真实 QQ。
+```powershell
+python -I -B -X utf8 tests/panel_verify.py "<AstrBot根目录>"
+python -I -B -X utf8 tests/archive_pair.py "<AstrBot根目录>" --long
+node --test history/cache-recovery.test.mjs history/index.test.mjs history/origin.test.mjs history/native-video.test.mjs
+node --test tests/connection-ui.cjs tests/archive.test.mjs
+```
+
+回归覆盖安装来源、旧实例干扰、启动选择、权限、跨会话工具、长路径、热重载、模拟握手及侧栏操作。自动化环境使用临时数据和合成消息。真实 QQ 登录、历史可见范围和过期附件能否下载仍取决于具体账号与 QQ 服务。

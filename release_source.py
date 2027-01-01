@@ -32,7 +32,7 @@ QQ_ARCHIVE = (
 DOWNLOAD_LIMIT = 15 * 60
 TAG = re.compile(r"v?[0-9]{1,5}(?:\.[0-9]{1,5}){2,3}")
 CHUNK = 256 * 1024
-HEADERS = {"User-Agent": "AstrBot-NapCat-Panel/2.2.3", "Accept-Encoding": "identity"}
+HEADERS = {"User-Agent": "AstrBot-NapCat-Panel/3.0.1", "Accept-Encoding": "identity"}
 Progress = Callable[[int, int], None]
 
 

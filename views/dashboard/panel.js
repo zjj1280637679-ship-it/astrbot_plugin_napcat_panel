@@ -11,6 +11,7 @@ const base = window.__NAPCAT_CTRL_BASE__;
 let statusData, catalog, selected, busy = false, scanning = false, toastId, timer;
 let lastPhase = "", currentPoll;
 let view = "auto", frameLoading = false, frameRequest = 0;
+let archiveOpen = false;
 let linking = false, linkDeadline = 0;
 const waitingForBot = () => Date.now() < linkDeadline;
 let choosingVersion = false, uploading = "", catalogChecked = false;
@@ -151,10 +152,29 @@ function renderConnection(s, signed, linked, loginHint, botLabel) {
   button.querySelector("span").textContent = label;
   button.querySelector("use").setAttribute("href", linked ? "#check" : "#link");
   $("liveState").textContent = title;
-  $("linkHint").textContent = hint;
+  const history = {
+    incompatible: "群历史扩展适用 v4.18.42",
+    fallback: "扩展未加载，当前使用原版",
+    standby: "群历史等待就绪",
+    waiting: "群历史等待接入",
+    unverified: "在「消息与附件」中核对群历史",
+  }[s.history];
+  $("linkHint").textContent = linked && history ? hint + " · " + history : hint;
 }
 function render() {
   const s = statusData;
+  $("historyRestart").hidden = !(s?.online && s.history === "restart");
+  $("archiveView").hidden = !archiveOpen;
+  $("archiveToggle").setAttribute("aria-pressed", String(archiveOpen));
+  $("checking").hidden = archiveOpen || !!s;
+  $("rescan").hidden = archiveOpen;
+  if (archiveOpen) {
+    for (const id of ["home","console","connection","reloadFrame"]) $(id).hidden = true;
+    $("consoleToggle").hidden = false;
+    $("consoleToggle").querySelector("span").textContent = managed() ? "返回控制台" : "返回首页";
+    $("foot").textContent = "当前 AstrBot 实例 · 各会话独立存储";
+    return;
+  }
   const locked = !!active();
   $("rescan").disabled = scanning || locked;
   $("import").disabled = !canInstall();
@@ -239,6 +259,11 @@ function render() {
   $("badge").classList.toggle("on", !!on);
   $("version").textContent = s.external ? "" : uploading ? "v4.18.42" : busyPhases.includes(job.phase) ? job.version || "" : (switching ? item.version : s.version || item?.version || "");
   $("heading").textContent = title;
+  if (item && !s.installed && !s.external && !locked && !on && canInstall()) {
+    subtitle += item.version?.replace(/^v/,"") === "4.18.42"
+      ? " 启动时从已校验的原包在本机接入群历史扩展。"
+      : " 如需群历史，请选 v4.18.42。";
+  }
   $("subtitle").textContent = subtitle;
   $("mainAction").querySelector("span").textContent = button;
   $("mainAction").querySelector("use").setAttribute("href","#" + glyph);
@@ -301,9 +326,9 @@ function poll() {
         leaveConsole();
         view = "auto";
       }
-      if (managed() && view === "auto") openConsole();
+      if (!archiveOpen && managed() && view === "auto") openConsole();
       // Catalog requests are for the installer. Never wait on GitHub to use a running console.
-      if (view !== "console" && !catalog && !scanning && !catalogChecked) scan();
+      if (!archiveOpen && view !== "console" && !catalog && !scanning && !catalogChecked) scan();
       render();
     } catch(e) {
       if (!statusData) $("checking").textContent = "未取得运行状态，正在重试…";
@@ -404,7 +429,7 @@ $("files").onchange = () => {
 function start(){
   if (statusData?.external || !statusData?.installed || managed()) return;
   perform(async () => {
-    await api("start",{},30000);
+    await api("start",{},60000);
     view = "auto";
   });
 }
@@ -455,11 +480,214 @@ function showHome() {
   render();
   if (!catalog && !scanning) scan();
 }
-$("consoleToggle").onclick=()=>view === "console" ? showHome() : openConsole();
+$("consoleToggle").onclick=()=>{
+  if (archiveOpen) return switchArchive(false);
+  if (view === "console") showHome(); else openConsole();
+};
 $("reloadFrame").onclick=openConsole;
 $("dismiss").onclick=()=>error("");
 $("import").onclick=()=>{if(canInstall()) $("files").click();};
 $("backVersion").onclick=()=>{choosingVersion=false;render();};
 $("linkBot").onclick=connect;
 $("rescan").onclick=()=>{poll();scan(true);};
+
+// Keep the console iframe alive when browsing archive settings. Its QR or
+// current NapCat page should not have to be opened again on the way back.
+const kinds = {image:"图片", video:"视频", record:"语音", file:"普通文件"};
+const columns = {indexed:"已收录", cached:"已缓存", pinned:"已收藏", pending:"待取", failed:"本次失败"};
+const reasons = {unavailable:"来源不可用", expired:"过期", over_limit:"超过上限", invalid:"校验未通过", error:"其他"};
+const archiveStates = {
+  offline:"猫窝收件暂未就绪。请稍后刷新，或查看猫窝启动日志。仍可安装 NapCat、扫码和连接机器人。",
+  invalid:"猫窝收件状态不完整，请刷新后重试。",
+  timeout:"收件状态读取超时。请稍后刷新，核对当前设置。",
+  error:"暂时无法读取收件状态，请检查猫窝日志后重试。",
+};
+const archiveButtons = [];
+let archiveData, archiveTimer, archiveExpiry, archiveBusy = false, limitsDirty = false;
+let defaultsBase = null;
+const currentDefaults = () => ({
+  group_archive:archiveData.config.group_archive, allow_delegation:archiveData.config.allow_delegation
+});
+const draftDefaults = () => ({group_archive:$("aGroup").checked, allow_delegation:$("aDelegate").checked});
+const equalDefaults = (a,b) => a.group_archive === b.group_archive && a.allow_delegation === b.allow_delegation;
+const formatCount = n => n.toLocaleString("zh-CN");
+const sizeLabel = n => n >= 1073741824 ? (n/1073741824).toFixed(2) + " GiB" :
+  n > 0 && n < 104858 ? "< 0.1 MiB" : mb(n);
+const timeLabel = sec => new Date(sec*1000).toLocaleString("zh-CN", {hour12:false});
+for (const [kind, name] of Object.entries(kinds)) {
+  const row = $("aRows").insertRow();
+  const head = document.createElement("th"), toggle = document.createElement("button");
+  head.scope = "row";
+  toggle.type = "button";
+  toggle.className = "aSwitch";
+  toggle.id = "cache_" + kind;
+  toggle.setAttribute("role","switch");
+  toggle.setAttribute("aria-label","自动缓存" + name);
+  toggle.textContent = name;
+  toggle.onclick = () => refreshArchive({[toggle.id]:!archiveData.config[toggle.id]});
+  archiveButtons.push(toggle);
+  head.append(toggle);
+  row.append(head);
+  for (const [key,label] of Object.entries(columns)) {
+    const cell = row.insertCell();
+    cell.id = kind+"_"+key;
+    cell.dataset.label = label;
+  }
+}
+function updateArchiveControls() {
+  for (const elem of [...archiveButtons, $("aPause"), $("aQuota"), $("aMax")]) {
+    elem.disabled = !archiveData || archiveBusy;
+  }
+  $("archiveRefresh").disabled = archiveBusy;
+  $("aSave").disabled = !archiveData || archiveBusy || !limitsDirty;
+  const locked = !archiveData || archiveBusy;
+  $("aGroup").disabled = $("aDelegate").disabled = locked;
+  $("aSaveDefaults").disabled = locked || !defaultsBase;
+}
+
+function renderArchive(data) {
+  const c = data.config, bridge = data.bridge;
+  const off = c.cache_mib === 0 || archiveButtons.every(b => !c[b.id]);
+  const delay = c.paused ? "已暂停" : off ? "未启用" : "已启用";
+  $("archiveContents").hidden = false;
+  $("archiveTime").textContent = data.last_event ? "最近收录 " + timeLabel(data.last_event) : "尚无收件记录";
+  $("aMessages").textContent = formatCount(data.messages);
+  $("aRooms").textContent = formatCount(data.rooms)+" 个会话";
+  $("aCached").textContent = sizeLabel(data.cache_bytes);
+  $("aPinned").textContent = sizeLabel(data.pinned_bytes);
+  $("aPending").textContent = formatCount(data.pending);
+  $("aRunning").textContent = "其中 "+formatCount(data.running)+" 件正在取回";
+  $("aMode").textContent = delay;
+  $("aMode").classList.toggle("on",!c.paused && !off);
+  $("aPause").textContent = c.paused ? "恢复取件" : "暂停取件";
+  $("aHint").textContent = c.paused ? "已暂停新的自动取件。仍会收录索引，正在下载的原件可继续完成。" :
+    c.cache_mib === 0 ? "会话容量为 0。设为正数后才会自动缓存。" :
+    off ? "请选择需要缓存的附件类型。" : "选择收到新附件时自动取回的原件类型。开关立即保存，已存原件保留。";
+  for (const kind of Object.keys(kinds)) {
+    $("cache_"+kind).setAttribute("aria-checked",String(c["cache_"+kind]));
+    for (const key of Object.keys(columns)) $(kind+"_"+key).textContent = formatCount(data.counts[kind][key]);
+  }
+  const errors = Object.keys(reasons).filter(k => data.reasons[k]).map(k => reasons[k]+" "+formatCount(data.reasons[k]));
+  $("aReasons").hidden = !errors.length;
+  $("aReasons").textContent = "本次未取回 · " + errors.join("　");
+  if (!limitsDirty) {
+    $("aQuota").value = c.cache_mib;
+    $("aMax").value = c.max_file_mib;
+  }
+  const verified = bridge.state === "ready";
+  const hint = {
+    waiting:["等待接入","请确认已启动兼容版本的 NapCat 并登录 QQ。"],
+    ready:["通道已验证","已收到有效的签名回复。"],
+    busy:["通道繁忙","请等当前请求完成后刷新。"],
+    unavailable:["暂不可用","未取得有效响应。可继续使用本地档案。"],
+    unverified:["尚未验证","未确认通道可用，可稍后刷新。"],
+  }[bridge.state];
+  const methods = bridge.methods.map(m=>({calendar:"日历",search:"搜索",original:"原件取回"})[m]);
+  $("aBridge").textContent = hint[0];
+  $("aBridge").classList.toggle("on",verified);
+  $("aMethods").textContent = verified && methods.length ? methods.join(" · ") : hint[1];
+  clearTimeout(archiveExpiry);
+  if (verified) archiveExpiry = setTimeout(()=>{
+    $("aBridge").classList.remove("on");
+    $("aBridge").textContent = "待复核";
+    $("aMethods").textContent = "请刷新核对当前通道。";
+  }, 10000);
+  $("aLast").textContent = bridge.last_ok ? "最近一次成功调用 " + timeLabel(bridge.last_ok) : "尚无成功的业务调用记录。";
+  $("aPolicy").textContent = "已保存 · 群归档" + (c.group_archive?"开启":"关闭") +
+    " · 子代理取件" + (c.allow_delegation ? (c.group_archive ? "允许" : "待归档开启后生效") : "关闭");
+  const conflict = defaultsBase && !equalDefaults(defaultsBase, c);
+  if (!defaultsBase || conflict) {
+    defaultsBase = null;
+    $("aGroup").checked = c.group_archive;
+    $("aDelegate").checked = c.allow_delegation;
+    $("aDraft").textContent = conflict ? "默认权限在别处发生变化。已显示最新值，请重新核对。" : "";
+  }
+}
+async function refreshArchive(changes) {
+  if (!archiveOpen || archiveBusy || (changes && !archiveData)) return;
+  archiveBusy = true;
+  clearTimeout(archiveTimer);
+  updateArchiveControls();
+  let notice = "";
+  try {
+    const result = await api("archive",changes,7000);
+    archiveData = result.archive;
+    if (!archiveData) notice = archiveStates[result.state] || archiveStates.error;
+    else {
+      if (changes && "cache_mib" in changes) limitsDirty = false;
+      if (changes?.defaults) {
+        if (!equalDefaults(archiveData.config, changes.defaults)) {
+          throw Error("默认权限保存结果尚未确认，请刷新核对。");
+        }
+        defaultsBase = null;
+      }
+      renderArchive(archiveData);
+      if (archiveData.skipped) notice = formatCount(archiveData.skipped) + " 个会话暂未读到，当前统计不完整。";
+      if (changes && archiveOpen) toast(changes.defaults ? "已保存默认权限" : "已更新缓存设置");
+    }
+  } catch(e) {
+    archiveData = null;
+    notice = e.message;
+  } finally {
+    archiveBusy = false;
+    if (!archiveData) {
+      $("archiveTime").textContent = changes ? "请刷新核对保存结果" : "暂时无法读取收件状态";
+      $("archiveContents").hidden = true;
+      limitsDirty = false;
+      defaultsBase = null;
+      $("toast").hidden = true;
+    }
+    $("archiveNotice").textContent = notice;
+    $("archiveNotice").hidden = !notice;
+    updateArchiveControls();
+    if (archiveOpen && !document.hidden && !limitsDirty && !(changes && !archiveData)) {
+      archiveTimer = setTimeout(()=>refreshArchive(),8000);
+    }
+  }
+}
+function switchArchive(open) {
+  archiveOpen = open;
+  defaultsBase = null;
+  clearTimeout(archiveTimer);
+  if (open) {
+    $("archiveContents").hidden = true;
+    $("archiveNotice").hidden = true;
+    $("archiveTime").textContent = "正在读取收件状态…";
+    render();
+    refreshArchive();
+  } else if (managed() && view !== "console") openConsole();
+  else {
+    render();
+    if (!managed() && !catalogChecked && statusData) scan();
+  }
+}
+$("archiveToggle").onclick = ()=>switchArchive(!archiveOpen);
+$("archiveRefresh").onclick = ()=>refreshArchive();
+$("aPause").onclick = ()=>refreshArchive({paused:!archiveData.config.paused});
+$("aGroup").onchange = $("aDelegate").onchange = ()=>{
+  if (!archiveData || archiveBusy) return;
+  const saved = currentDefaults();
+  defaultsBase = equalDefaults(saved, draftDefaults()) ? null : saved;
+  $("aDraft").textContent = defaultsBase ? "权限尚未保存。切换页面将放弃修改。" : "";
+  updateArchiveControls();
+};
+$("aSaveDefaults").onclick = ()=>{
+  if (!defaultsBase || archiveBusy || !archiveData) return;
+  refreshArchive({expected:defaultsBase, defaults:draftDefaults()});
+};
+$("aLimits").oninput = ()=>{
+  clearTimeout(archiveTimer);
+  limitsDirty = true;
+  updateArchiveControls();
+};
+$("aLimits").onsubmit = e=>{
+  e.preventDefault();
+  if (limitsDirty && $("aLimits").reportValidity()) {
+    refreshArchive({cache_mib:$("aQuota").valueAsNumber, max_file_mib:$("aMax").valueAsNumber});
+  }
+};
+document.addEventListener("visibilitychange",()=>{
+  clearTimeout(archiveTimer);
+  if (!document.hidden && archiveOpen && !limitsDirty) refreshArchive();
+});
 poll();

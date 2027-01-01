@@ -31,12 +31,14 @@
    <h1>NapCat <span>猫窝</span></h1>
   </div>
   <div class="tools">
+   <button id="archiveToggle" class="light" aria-controls="archiveView" aria-pressed="false"><svg aria-hidden="true"><use href="#archive"/></svg>消息与附件</button>
    <button id="consoleToggle" class="light" hidden><svg><use href="#desktop"/></svg><span>控制台</span></button>
    <button class="light" id="reloadFrame" hidden><svg><use href="#refresh"/></svg><span>刷新控制台</span></button>
    <button id="rescan" class="light"><svg><use href="#refresh"/></svg><span>检查更新</span></button>
   </div>
  </header>
  <div id="alert" hidden role="alert"><span></span><button class="bare" id="dismiss" aria-label="关闭"><svg><use href="#close"/></svg></button></div>
+ <p id="historyRestart" role="status" hidden><strong>新版群历史扩展将在重启 NapCat 后生效。</strong>可继续使用当前连接。方便时退出内置 QQ，再从猫窝启动即可。</p>
  <p id="checking" role="status">正在检查本机 NapCat…</p>
  <section id="connection" aria-label="连接 AstrBot 机器人" hidden>
   <button id="linkBot" class="primary" aria-describedby="linkHint" disabled>
@@ -82,7 +84,66 @@
  <section id="console" hidden>
   <iframe id="ncFrame" title="NapCat 控制台" referrerpolicy="no-referrer"></iframe>
  </section>
- <footer><span>NapCat 猫窝 · 2.2.3</span><span id="foot">本机运行</span></footer>
+ <section id="archiveView" aria-labelledby="archiveTitle" hidden>
+  <div class="archiveHead">
+   <div>
+    <h2 id="archiveTitle">消息与附件</h2>
+    <p id="archiveTime" role="status">正在读取收件状态…</p>
+   </div>
+   <button class="light" id="archiveRefresh"><svg aria-hidden="true"><use href="#refresh"/></svg>刷新</button>
+  </div>
+  <div id="archiveNotice" hidden role="alert"></div>
+  <div id="archiveContents" hidden>
+   <div class="archiveSummary">
+    <div><span>收录消息</span><b id="aMessages"></b><small id="aRooms"></small></div>
+    <div><span>自动缓存</span><b id="aCached"></b><small>各会话独立计量</small></div>
+    <div><span>已收藏</span><b id="aPinned"></b><small>不占自动缓存额度</small></div>
+    <div><span>待取原件</span><b id="aPending"></b><small id="aRunning"></small></div>
+   </div>
+   <section class="card collect">
+    <div class="title">
+     <h3>自动缓存 <span id="aMode" class="live"></span></h3>
+     <button id="aPause" class="outline"></button>
+    </div>
+    <p id="aHint"></p>
+    <table aria-label="四类附件的自动缓存开关与收件情况">
+     <thead><tr><th>收到时缓存</th><th>已收录</th><th>已缓存</th><th>已收藏</th><th>待取</th><th>本次失败</th></tr></thead>
+     <tbody id="aRows"></tbody>
+    </table>
+    <p id="aReasons" hidden></p>
+    <p class="aNote">收录只表示有索引。待办自收件起保留 1 小时，过期后仍可按需取件。失败次数从本次加载起累计。视频开关也适用于常见视频文件。</p>
+   </section>
+   <div class="archiveBottom">
+    <section class="card">
+     <h3>缓存容量</h3>
+     <form id="aLimits">
+      <label>每会话共享 · MiB<input id="aQuota" type="number" min="0" max="16384" step="1" required inputmode="numeric"></label>
+      <label>单件上限 · MiB<input id="aMax" type="number" min="1" max="512" step="1" required inputmode="numeric"></label>
+      <button class="primary" type="submit" id="aSave" disabled>保存容量</button>
+     </form>
+     <p>每会话 0–16384 MiB，单件 1–512 MiB。设为 0 后新消息只留索引，已有原件保留。缓存空间不足时淘汰较早的自动缓存。</p>
+    </section>
+    <section class="card">
+     <div class="title"><h3>群历史扩展</h3><span class="live" id="aBridge"></span></div>
+     <p id="aMethods"></p>
+     <p id="aLast"></p>
+    </section>
+   </div>
+   <details class="archiveGuide">
+    <summary>分群设置与默认权限</summary>
+    <p id="aPolicy"></p>
+    <div class="aDefaults">
+     <label><input type="checkbox" id="aGroup" disabled>默认归档群消息</label>
+     <label><input type="checkbox" id="aDelegate" disabled>默认允许子代理取件</label>
+     <button type="button" class="primary" id="aSaveDefaults" disabled>保存默认权限</button>
+    </div>
+    <p id="aDraft" role="status"></p>
+    <p>保存仅影响沿用默认设置的群。子代理取件需要开启归档，所选外部模型可能收到问题和原件。自动缓存不会调用模型。</p>
+    <p>群内发送「/档案库 状态」查看本群设置。管理员可用「/档案库 开启」「/档案库 关闭」单独调整归档，用「/档案库 开启委派」「/档案库 关闭委派」管理子代理取件。开启委派会同时开启归档。「/档案库 默认」恢复默认权限。</p>
+   </details>
+  </div>
+ </section>
+ <footer><span>NapCat 猫窝 · 3.0.1</span><span id="foot">本机运行</span></footer>
 </div>
 <dialog id="dialog" aria-labelledby="dialogHeading" aria-describedby="dialogBody">
  <form method="dialog">

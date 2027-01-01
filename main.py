@@ -8,6 +8,7 @@ import os
 import re
 import secrets
 import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -16,9 +17,13 @@ import aiohttp
 from aiohttp import web
 
 from astrbot.api import logger
+from astrbot.api.event import AstrMessageEvent, filter
+from astrbot.api.provider import ProviderRequest
 from astrbot.api.star import Context, Star, register
 from astrbot.core.utils.astrbot_path import get_astrbot_plugin_data_path
 
+from .archive_entry import archive_state, configure_archive_entry
+from .archive_panel import archive_response
 from .panel_connection import PanelConnection
 from .portable_install import shell_core
 from .setup_manager import SetupManager
@@ -195,8 +200,8 @@ def _hidden_popen(cmd: list[str], cwd: str, env: dict[str, str] | None = None) -
 @register(
     "astrbot_plugin_napcat_panel",
     "zjj1280637679-ship-it",
-    "一键连接机器人。登录 QQ 后点一下，猫窝自动填好已有 OneBot v11 的地址、端口和令牌。",
-    "2.2.3",
+    "一键连接机器人。在同一侧栏管理 NapCat、群历史扩展和消息与附件的自动缓存。",
+    "3.0.1",
 )
 class NapCatPanelPlugin(Star):
     def __init__(self, context: Context) -> None:
@@ -207,6 +212,11 @@ class NapCatPanelPlugin(Star):
         self._launch_lock = asyncio.Lock()
         self._closing = False
         self._next_start = 0.0
+        self._archive_failed = False
+        self._archive_fallback = False
+        self.archive_engine = None
+        self._archive_control = None
+        self._previous_bridge = None
         self.connection = PanelConnection(context, self.webui_url, self._fetch_napcat_credential)
         self._ctrl_token = "nc_loc_" + secrets.token_urlsafe(24)
         self._proxy_session_id = "nc_sid_" + secrets.token_urlsafe(24)
@@ -302,7 +312,27 @@ class NapCatPanelPlugin(Star):
         env["NAPCAT_INJECT_PATH"] = str(hook_dll)
         env["NAPCAT_LAUNCHER_PATH"] = str(boot_exe)
         env["NAPCAT_MAIN_PATH"] = str(nd / "napcat.mjs")
-        proc = _hidden_popen([str(boot_exe), str(qq_exe), str(hook_dll)], str(nd), env=env)
+        env.pop("ASTRBOT_ARCHIVE_INBOX", None)
+        selected = env.copy()
+        extended = not self._archive_failed and await asyncio.to_thread(
+            configure_archive_entry, selected, nd, Path(get_astrbot_plugin_data_path())
+        )
+        self._archive_fallback = not extended
+        cmd = [str(boot_exe), str(qq_exe), str(hook_dll)]
+        while True:
+            # Preparing the entry or retrying the stock launcher gives another
+            # instance time to take the port. Recheck before every spawn.
+            if await self._owner() != "free" or self._closing:
+                return {"ok": False, "error": "启动条件已变化，请刷新猫窝后重试。"}
+            try:
+                proc = _hidden_popen(cmd, str(nd), env=selected if extended else env)
+                break
+            except OSError:
+                if not extended:
+                    raise
+                # Only retry once, when no child was created.
+                self._archive_failed = self._archive_fallback = True
+                extended = False
         self._next_start = time.monotonic() + 45
         try:
             async with asyncio.timeout(15):
@@ -312,9 +342,13 @@ class NapCatPanelPlugin(Star):
                         return {"ok": True, "online": True}
                     if proc.poll() not in (None, 0):
                         self._next_start = 0
+                        if extended:
+                            self._archive_failed = True
+                            return {"ok": False, "error": "启动程序提前退出。再次启动将使用原版入口。"}
                         return {"ok": False, "error": "启动程序提前退出，请检查 QQ 与 NapCat 版本。"}
         except TimeoutError:
-            pass
+            if extended:
+                self._archive_failed = True
         return {"ok": False, "error": "15 秒内未检测到 NapCat，仍会继续检查，请勿重复启动。"}
 
     def _is_allowed_host(self, host_header: str) -> bool:
@@ -458,6 +492,7 @@ class NapCatPanelPlugin(Star):
         app.router.add_post("/_ncpanel/import", self._import)
         app.router.add_post("/_ncpanel/recover", self._import)
         app.router.add_post("/_ncpanel/connect", self._connect)
+        app.router.add_route("*", "/_ncpanel/archive", self._archive)
         app.router.add_route("*", "/{tail:.*}", self._handle_proxy)
         return app
 
@@ -491,12 +526,17 @@ class NapCatPanelPlugin(Star):
         has_token = bool(self._read_napcat_token())
         online = owner == "owned" and has_token and await self._is_napcat_online()
         details = await self.connection.status(online, has_token)
+        history = await asyncio.to_thread(archive_state, self.setup.root.parent,
+                                          self.setup.version, self._archive_fallback, self._previous_bridge, online)
         return web.json_response({
             "ok": True, "online": online, "has_token": has_token,
-            "external": owner in ("external", "unknown"),
+            "history": history, "external": owner in ("external", "unknown"),
             "installed": self.setup.shell is not None, "version": self.setup.version,
             "job": self.setup.job, "starting": self._launch_lock.locked(), **details,
         })
+
+    async def _archive(self, request: web.Request) -> web.Response:
+        return await archive_response(self._archive_control, request)
 
     async def _releases(self, _request: web.Request) -> web.Response:
         return web.json_response(await self.setup.catalog())
@@ -732,6 +772,53 @@ class NapCatPanelPlugin(Star):
         except Exception as exc:
             return web.json_response({"ok": False, "error": f"NapCat upstream error: {exc}"}, status=502)
 
+    @filter.command("档案库")
+    async def control(self, event: AstrMessageEvent, action: str = "状态"):
+        """查看本会话收件状态，由管理员调整本会话的归档与子代理取件权限。"""
+        engine = self.archive_engine
+        if engine is not None:
+            async for result in engine.control(event, action):
+                yield result
+
+    @filter.event_message_type(
+        filter.EventMessageType.GROUP_MESSAGE | filter.EventMessageType.PRIVATE_MESSAGE,
+        priority=sys.maxsize - 3,
+    )
+    async def capture(self, event: AstrMessageEvent):
+        if self.archive_engine is not None:
+            await self.archive_engine.capture(event)
+
+    @filter.on_llm_request(priority=10)
+    async def on_request(self, event: AstrMessageEvent, req: ProviderRequest):
+        if self.archive_engine is not None:
+            await self.archive_engine.on_request(event, req)
+
+    @filter.on_agent_done()
+    async def finish_exports(self, event, run_context, response):
+        if self.archive_engine is not None:
+            await self.archive_engine.finish_exports(event, run_context, response)
+
+    async def _init_archive(self):
+        if self.archive_engine is not None:
+            return
+        from .archive.settings import LEGACY
+        from .archive_migration import prepare_archive
+        from .archive.engine import QQArchive
+        from .archive.archive_service import ArchiveControl
+        registered = getattr(self.context, "get_registered_star", None)
+        if registered and getattr(registered(LEGACY), "name", None) == LEGACY:
+            raise RuntimeError("检测到旧档案库，禁止同时收件")
+        cfg, previous = await asyncio.to_thread(prepare_archive, self.setup.root, self.setup.shell)
+        engine = QQArchive(self.context, cfg, self.setup.root / "archive", previous)
+        try:
+            await engine.initialize()
+            self._archive_control = ArchiveControl(engine)
+        except BaseException:
+            await engine.terminate()
+            raise
+        self._previous_bridge = previous
+        self.archive_engine = engine
+
     async def initialize(self) -> None:
         self._closing = False
         if self._http_client is None or self._http_client.closed:
@@ -750,8 +837,18 @@ class NapCatPanelPlugin(Star):
             self._sync_local_auth_js()
             logger.info(f"[napcat_panel] Sandbox-compatible NapCat proxy listening on http://127.0.0.1:{self.control_port}")
 
+        try:
+            await self._init_archive()
+        except Exception as exc:
+            # A failed import or migration must not disable the QQ console.
+            logger.error("[napcat_panel] 内置档案库未就绪（%s）。请检查旧版冲突、收件设置和数据目录。", type(exc).__name__)
+
     async def terminate(self) -> None:
         self._closing = True
+        engine = self.archive_engine
+        self.archive_engine = self._archive_control = None
+        if engine is not None:
+            await engine.terminate()
         # A launch may have started before the uninstall request. Let it settle
         # before the manager checks which executables hold the data directory.
         async with self._launch_lock:

@@ -125,6 +125,7 @@ progress {accent-color:#e44681;width:100%;height:12px;display:block}
  .status li p{font-size:12px;max-width:120px}.status h4{font-size:13px}
 }
 @media(max-width:375px){h1 span{display:none}.intro .actions svg{display:none}.light{padding-inline:7px}.pick{padding-inline:7px}.selected .tiny svg{display:none}}
+#historyRestart {margin:0 0 12px;padding:10px 15px;border:1px solid #e4d6fa;border-radius:12px;background:#f8f5ff;color:#65498d;font-size:14px;line-height:1.6}
 #checking {padding:45px 0;text-align:center;color:var(--muted)}
 #promise {display:flex;align-items:center;gap:7px;flex-wrap:wrap;font-size:13px;color:#83415f;margin-top:11px}
 #promise span {font-weight:760;color:#b01754}
@@ -183,3 +184,92 @@ iframe {flex:1;width:100%;min-width:0;border:1px solid var(--line);background:wh
  #promise svg {display:none}
 }
 @media(prefers-reduced-motion:reduce){*{transition:none!important}}
+
+/* Keep the console accessible even when the embedded archive is unavailable. */
+#archiveToggle {background:#fff0f6;color:#aa2457;border-color:#fac7db}
+#archiveToggle svg {color:inherit}
+#archiveToggle:is(:hover,[aria-pressed=true]) {background:#c92460;color:white;border-color:transparent}
+#archiveView {font-variant-numeric:tabular-nums}
+.archiveHead,.archiveSummary,.archiveBottom {display:flex;gap:15px;justify-content:space-between}
+.archiveHead {align-items:center;margin-bottom:20px}
+.archiveHead h2 {font-size:clamp(23px,3vw,34px);max-width:none;margin:3px 0 6px}
+#archiveView p,.archiveSummary small {color:#736571;line-height:1.7;font-size:13px;overflow-wrap:anywhere}
+#archiveNotice,#archiveView #aReasons {background:#fff2e7;color:#8c472c;padding:12px 16px;margin-bottom:14px;border:1px solid #ffdcc5;border-radius:13px}
+.archiveSummary {display:grid;grid-template-columns:repeat(4,minmax(0,1fr));border:1px solid #ffd7e6;border-radius:21px;padding:20px 12px;margin-bottom:16px;background:linear-gradient(110deg,#fff2f7,#ffebf2)}
+.archiveSummary div {min-width:0;padding-left:clamp(10px,1.7vw,20px)}
+.archiveSummary div:not(:first-child){border-left:1px solid #f1cfdc}
+.archiveSummary span {font-weight:650;color:#77304f}
+.archiveSummary b {display:block;font-size:clamp(20px,2.6vw,29px);overflow-wrap:anywhere;color:#522338;line-height:1.35;margin:3px 0}
+.archiveSummary small {font-size:12px}
+#archiveView .title {margin-bottom:6px;flex-wrap:wrap}
+#archiveView .live {font-weight:500;letter-spacing:0}
+#aMode {margin-left:6px}
+#aPause {min-height:36px;padding:0 14px;font-size:13px}
+.collect table {border-collapse:collapse;width:100%;text-align:right;margin:14px 0}
+.collect th,.collect td {padding:10px 9px}
+.collect th:first-child {text-align:left}
+.collect thead {background:#fff6fa;color:#81536a;font-size:13px}
+.collect thead th {font-weight:600}
+.collect thead th:first-child {border-radius:10px 0 0 10px;padding-left:13px}
+.collect thead th:last-child {border-radius:0 10px 10px 0}
+.collect tbody tr {border-bottom:1px solid var(--line)}
+.collect tbody th {padding-block:3px}
+.aSwitch {font-weight:600;gap:12px;padding:0 4px;min-height:45px}
+.aSwitch:hover:enabled {color:var(--pink)}
+.aSwitch::before {display:inline-block;content:"";width:38px;height:22px;border-radius:18px;background:radial-gradient(circle 8px at 11px center,#fff 95%,transparent),#a797a4}
+.aSwitch[aria-checked=true]::before {background:radial-gradient(circle 8px at 27px center,#fff 95%,transparent),#d42868}
+.archiveBottom {display:grid;grid-template-columns:1.3fr 1fr;margin:16px 0}
+#aLimits {display:flex;align-items:flex-end;flex-wrap:wrap;gap:10px;margin:13px 0 11px}
+#aLimits label {flex:1;min-width:109px;font-size:13px;color:var(--fg)}
+#aLimits input {display:block;width:100%;min-height:40px;background:#fffafd;border:1px solid #e2cdda;border-radius:10px;padding:5px 10px;margin-top:5px;font:600 15px "Segoe UI",sans-serif;color:var(--ink)}
+#aLimits input:focus-visible {outline:2px solid #e9538b;outline-offset:1px}
+#aSave {min-height:40px;padding:0 16px}
+#aMethods,#aLast,.archiveGuide p {margin-top:9px}
+.archiveGuide {background:white;border:1px solid var(--line);border-radius:16px;padding:13px 21px}
+.archiveGuide summary {cursor:pointer;font-weight:600}
+.aDefaults {display:flex;align-items:center;flex-wrap:wrap;gap:5px 24px;margin-top:8px}
+.aDefaults label {display:flex;align-items:center;gap:8px;min-height:40px;cursor:pointer;font-weight:600}
+.aDefaults input {width:18px;height:18px;accent-color:var(--pink);margin:0}
+.aDefaults button {margin-left:auto;padding-inline:16px;min-height:40px}
+#archiveView #aDraft {color:#a22656;font-weight:600}
+#aDraft:empty {display:none}
+@media (max-width:710px) {
+ .aDefaults {gap:3px 18px}
+ .aDefaults button {width:100%;margin-top:6px}
+}
+@media(max-width:800px) {
+ .archiveBottom {grid-template-columns:1fr}
+ .archiveSummary {gap:9px;padding-inline:4px}
+ .collect th,.collect td {padding-inline:5px}
+}
+@media(max-width:640px) {
+ header {flex-wrap:wrap}
+ .tools {flex-wrap:wrap}
+ .archiveSummary {grid-template-columns:1fr 1fr;padding:14px 6px;gap:15px 6px}
+ .archiveSummary div:nth-child(3){border-left:0}
+ .collect th,.collect td {padding-inline:3px}
+ .collect table {font-size:13px}
+ .collect thead {font-size:12px}
+ .aSwitch {gap:7px}
+}
+@media(max-width:485px) {
+ header {gap:10px}
+ .tools {width:100%;justify-content:flex-start;gap:5px}
+ .tools .light {flex:1 0 auto;min-height:37px}
+ .tools svg {display:none}
+ #archiveView .card {border-radius:16px}
+ .collect table {display:block;text-align:left}
+ .collect thead {position:absolute;overflow:hidden;width:1px;height:1px;clip-path:inset(50%)}
+ .collect tbody {display:block}
+ .collect tr {display:grid;grid-template-columns:repeat(4,1fr);gap:0 8px;padding:3px 0 9px;align-items:center}
+ .collect tbody th {padding:0;grid-column:1/4}
+ .collect td {padding:0;overflow-wrap:anywhere}
+ .collect td::before {display:block;content:attr(data-label);color:var(--muted);font-size:11px}
+ .collect td:last-child {grid-column:4;grid-row:1;text-align:left;color:#975265}
+ .aSwitch {padding:0}
+ #aLimits label {min-width:100px}
+ #aSave {width:100%}
+ #aMode {margin-left:2px}
+ #aPause {padding:0 9px}
+ .archiveSummary small {display:block}
+}

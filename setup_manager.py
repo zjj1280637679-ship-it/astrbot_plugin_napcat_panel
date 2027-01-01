@@ -15,6 +15,7 @@ from aiohttp import web
 
 from . import portable_install as installer
 from . import release_source as releases
+from .archive_entry import configure_archive_entry
 
 
 UPLOAD_TIMEOUT = 180
@@ -158,6 +159,11 @@ class SetupManager:
         result = installer.install(stage, stage / "QQ.exe", dest, version, digests=choice["digests"])
         if result != dest or not installer.valid_shell(result):
             raise ValueError("安装结果不完整，旧版本仍保留。")
+        # Prepare only the verified local entry. No client, listener or login
+        # starts here. The launcher rechecks the complete tree before use.
+        nd = installer.shell_core(result)
+        if nd is not None and version.lstrip("v") == "4.18.42":
+            configure_archive_entry({}, nd, self.root.parent)
         state = {"schema": 1, "version": version, "build": build, "source": choice["source"],
                  "qq_source": choice["qq_source"]}
         payload = json.dumps(state).encode("ascii")
