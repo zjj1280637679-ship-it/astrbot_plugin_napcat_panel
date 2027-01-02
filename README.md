@@ -1,4 +1,4 @@
-<p align="center"><img src="docs/art/home-v2.webp" alt="夕阳照进阁楼。小橘一爪按亮绿按钮，电脑里的小猫也醒了。"></p>
+<p align="center"><img src="docs/art/home-v3.webp" alt="夕阳照进阁楼。小橘一爪按亮绿按钮，电脑里的小猫也醒了。"></p>
 
 <h1 align="center">NapCat 猫窝</h1>
 
